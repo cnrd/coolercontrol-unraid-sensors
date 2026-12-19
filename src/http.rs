@@ -3,7 +3,7 @@
 //! Minimal HTTP/1.1 JSON endpoint for the CoolerControl plugin data proxy.
 //!
 //! The daemon reverse-proxies `/plugins/unraid-sensors/data/*` from the
-//! plugin UI to `http://127.0.0.1:<port>/*` (daemon-enforced: GET/POST only,
+//! plugin UI to `proxy.sock` or the manual install's loopback port (GET/POST only,
 //! JSON only, size-capped). This server implements exactly that surface:
 //!
 //! - `GET /snapshot` — the current collector snapshot as JSON, for the
@@ -11,7 +11,7 @@
 //! - `GET /health` — liveness for local debugging.
 //!
 //! Security posture (mirrors the proxy's own rules):
-//! - binds `127.0.0.1` only;
+//! - listens in the private runtime directory or on `127.0.0.1` only;
 //! - serves no secrets: `var.ini` content never enters the payload (only the
 //!   allowlisted fields the collector already parsed), and disk ids are
 //!   included because the UI needs them for per-disk policies — they stay on
@@ -21,16 +21,18 @@
 use std::time::Duration;
 
 use serde::Serialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, UnixListener};
 use tokio::task::JoinHandle;
+use tokio_stream::wrappers::{TcpListenerStream, UnixListenerStream};
+use tokio_stream::{Stream, StreamExt};
 
 use crate::collector::{HealthLevel, SharedSnapshot, Snapshot};
 use crate::inventory::ExcludedDisk;
 use crate::state::ThermalState;
 use crate::{SERVICE_ID, VERSION};
 
-/// Default port for the plugin data proxy (must match `manifest.toml`).
+/// Default port for manual installs (must match `manifest-local.toml`).
 pub const DEFAULT_PROXY_PORT: u16 = 8797;
 
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
@@ -40,10 +42,26 @@ const READ_TIMEOUT: Duration = Duration::from_secs(2);
 pub async fn spawn(snapshot: SharedSnapshot, port: u16) -> anyhow::Result<(u16, JoinHandle<()>)> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     let bound_port = listener.local_addr()?.port();
-    let task = tokio::spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok((stream, _peer)) => {
+    let task = serve(snapshot, TcpListenerStream::new(listener));
+    Ok((bound_port, task))
+}
+
+/// Managed packages use HTTP/1.1 over the daemon's private proxy socket.
+pub fn spawn_unix(snapshot: SharedSnapshot, listener: UnixListener) -> JoinHandle<()> {
+    serve(snapshot, UnixListenerStream::new(listener))
+}
+
+fn serve<S>(
+    snapshot: SharedSnapshot,
+    mut incoming: impl Stream<Item = std::io::Result<S>> + Send + Unpin + 'static,
+) -> JoinHandle<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        while let Some(connection) = incoming.next().await {
+            match connection {
+                Ok(stream) => {
                     let snapshot = snapshot.clone();
                     tokio::spawn(async move {
                         if let Err(err) = handle_connection(stream, snapshot).await {
@@ -57,11 +75,13 @@ pub async fn spawn(snapshot: SharedSnapshot, port: u16) -> anyhow::Result<(u16, 
                 }
             }
         }
-    });
-    Ok((bound_port, task))
+    })
 }
 
-async fn handle_connection(mut stream: TcpStream, snapshot: SharedSnapshot) -> anyhow::Result<()> {
+async fn handle_connection(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    snapshot: SharedSnapshot,
+) -> anyhow::Result<()> {
     // GET requests carry no body; read only what arrived (request line at
     // minimum). Anything unexpected gets a short, capped response.
     let mut buf = [0u8; 8192];
@@ -324,6 +344,7 @@ mod tests {
     use crate::collector::DiskSensor;
     use crate::inventory::{DiskSource, UnraidDisk};
     use crate::state::DiskReading;
+    use tokio::net::TcpStream;
 
     fn test_disk(key: &str, name: &str) -> UnraidDisk {
         UnraidDisk {

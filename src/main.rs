@@ -33,6 +33,10 @@ const ENV_CC_LOG: &str = "CC_LOG";
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
 struct Args {
+    /// Use CoolerControl's managed package directories and Unix sockets.
+    #[arg(long, conflicts_with_all = ["socket", "config", "http_port"])]
+    package: bool,
+
     /// Unix socket path to serve the gRPC DeviceService on.
     #[arg(long, default_value = "/tmp/unraid-sensors.sock")]
     socket: PathBuf,
@@ -79,7 +83,17 @@ async fn main() -> Result<()> {
         args.devs_ini.display()
     );
 
-    let config_path = args.config.clone().or_else(default_config_path);
+    let (socket, proxy_socket, config_path) = if args.package {
+        let runtime = package_dir("CC_PLUGIN_RUNTIME_DIR")?;
+        let state = package_dir("CC_PLUGIN_STATE_DIR")?;
+        (
+            runtime.join("device.sock"),
+            Some(runtime.join("proxy.sock")),
+            Some(state.join("config.json")),
+        )
+    } else {
+        (args.socket, None, args.config.or_else(default_config_path))
+    };
     let mut collector = Collector::new(
         StatePaths {
             disks_ini: args.disks_ini.clone(),
@@ -99,9 +113,18 @@ async fn main() -> Result<()> {
         run_token.clone(),
     );
 
-    // Local data proxy for the plugin UI (best effort: a bind failure
-    // degrades the UI, never the sensors).
-    if args.http_port != 0 {
+    let listener = bind_socket(&socket).await?;
+    // Managed plugins never listen on TCP, even if the proxy socket fails.
+    let mut bound_proxy = None;
+    if let Some(path) = proxy_socket {
+        match bind_socket(&path).await {
+            Ok(proxy) => {
+                unraid_sensors::http::spawn_unix(collector.snapshot_handle(), proxy);
+                bound_proxy = Some(path);
+            }
+            Err(err) => error!("Plugin data proxy disabled ({}): {err}", path.display()),
+        }
+    } else if args.http_port != 0 {
         match unraid_sensors::http::spawn(collector.snapshot_handle(), args.http_port).await {
             Ok((port, _handle)) => {
                 info!("Plugin data proxy on 127.0.0.1:{port}");
@@ -115,8 +138,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    let listener = bind_socket(&args.socket).await?;
-    info!("Serving on {}", args.socket.display());
+    info!("Serving on {}", socket.display());
 
     // Keep refreshing until shutdown. The loop re-reads the configured
     // interval every iteration (P3-01), and a watchdog takes the process down
@@ -138,7 +160,10 @@ async fn main() -> Result<()> {
         .await;
 
     // Remove our socket file so a restart can bind cleanly.
-    let _ = tokio::fs::remove_file(&args.socket).await;
+    let _ = tokio::fs::remove_file(socket).await;
+    if let Some(path) = bound_proxy {
+        let _ = tokio::fs::remove_file(path).await;
+    }
 
     result.context("gRPC server failed")?;
     info!("Shutdown complete");
@@ -166,12 +191,13 @@ async fn bind_socket(path: &std::path::Path) -> Result<UnixListener> {
                     "another {SERVICE_ID} instance is already serving {}",
                     path.display()
                 ),
-                Err(_) => {
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
                     // Stale socket file: nothing listening.
                     tokio::fs::remove_file(path)
                         .await
                         .with_context(|| format!("removing stale socket {}", path.display()))?;
                 }
+                Err(err) => return Err(err).context("checking existing socket"),
             }
         } else {
             bail!(
@@ -181,6 +207,14 @@ async fn bind_socket(path: &std::path::Path) -> Result<UnixListener> {
         }
     }
     Ok(UnixListener::bind(path)?)
+}
+
+fn package_dir(name: &str) -> Result<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os(name).with_context(|| format!("missing {name}"))?);
+    if !dir.is_absolute() || !dir.is_dir() {
+        bail!("{name} must point to an existing absolute directory");
+    }
+    Ok(dir)
 }
 
 fn default_config_path() -> Option<PathBuf> {

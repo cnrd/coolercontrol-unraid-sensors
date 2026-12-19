@@ -152,6 +152,9 @@ fi
 
 tar -xzf "$TMP_DIR/$TARBALL" -C "$TMP_DIR"
 [ -d "$TMP_DIR/$PLUGIN_ID" ] || die "bundle does not contain a $PLUGIN_ID/ folder"
+if grep -Eq '^manifest_version[[:space:]]*=[[:space:]]*2' "$TMP_DIR/$PLUGIN_ID/manifest.toml"; then
+    die "catalog package: use CoolerControl to install it, or download the -x86_64.tar.gz manual bundle"
+fi
 
 # Install every packaged file. An existing user config.json is never
 # touched; config-example.json is always refreshed as a reference. The plugin

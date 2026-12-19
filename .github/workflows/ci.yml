@@ -4,7 +4,12 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -49,6 +54,31 @@ jobs:
         run: file target/x86_64-unknown-linux-musl/release/unraid-sensors | grep -i static
       - name: Install from simulated GitHub release
         run: sh tests/install.sh dist/unraid-sensors-*-x86_64.tar.gz
+      - name: Verify release tag
+        if: github.ref_type == 'tag'
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)"
+      - name: Validate managed package with CoolerControl
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        env:
+          # The 5.2 release predates `plugin check`. Pin the catalog implementation.
+          CC_REV: 3ce06d13589a25c0b1f8fc5af00f2f17e80d4f84
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          sudo apt-get install -y libdrm-dev pkg-config
+          cc="$RUNNER_TEMP/coolercontrol"
+          git init -q "$cc"
+          git -C "$cc" fetch --depth=1 https://gitlab.com/coolercontrol/coolercontrol.git "$CC_REV"
+          git -C "$cc" checkout --detach "$CC_REV"
+          cargo build --locked --manifest-path "$cc/coolercontrold/Cargo.toml" -p coolercontrold
+          make catalog-check COOLERCONTROLD="$cc/coolercontrold/target/debug/coolercontrold"
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        with:
+          name: unraid-sensors-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
 
   ui-tests:
     name: Plugin UI tests (jsdom)

@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# For manual installs in the local plugins directory.
+id = "unraid-sensors"
+type = "device"
+version = "0.4.0"
+url = "https://github.com/cnrd/coolercontrol-unraid-sensors"
+description = "Reads Unraid's local emhttpd files for disk temperatures, standby, parity and array state. Never polls drives, controls fans or changes Unraid settings."
+executable = "unraid-sensors"
+address = "/tmp/unraid-sensors.sock"
+privileged = false
+
+[proxy]
+enabled = true
+port = 8797

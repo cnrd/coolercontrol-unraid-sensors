@@ -452,8 +452,7 @@
       notices.push([
         "err",
         state.snapshotError ??
-          "No data from the plugin. Check that the plugin is running and that " +
-          "the data proxy port in manifest.toml matches the plugin's --http-port (default 8797).",
+          "No data from the plugin. Check the plugin status and data proxy logs.",
       ]);
     } else {
       if (state.snapshot.inventory_notice)
@@ -734,9 +733,7 @@
       if (result == null) {
         state.snapshot = null;
         state.snapshotError =
-          "The plugin's data endpoint did not respond. Check that the plugin " +
-          "is running and that the data proxy port in manifest.toml matches " +
-          "the plugin's --http-port (default 8797).";
+          "The plugin's data endpoint did not respond. Check the plugin status and data proxy logs.";
       } else {
         state.snapshot = result;
         state.snapshotError = null;

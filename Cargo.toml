@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 [package]
 name = "unraid-sensors"
-version = "0.3.1"
+version = "0.4.0"
 description = "CoolerControl device plugin exposing Unraid storage sensors (read-only, no disk polling)"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/cnrd/coolercontrol-unraid-sensors"

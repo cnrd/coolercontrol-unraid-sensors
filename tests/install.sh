@@ -37,6 +37,12 @@ echo '{}' > "$plugin/config.json"
 sh install.sh --plugins-dir "$tmp/plugins" --version "$version" --target x86_64
 grep -Fx '{}' "$plugin/config.json"
 
+if sh install.sh --plugins-dir "$tmp/plugins" --bundle "${bundle%.tar.gz}-musl.tar.gz" 2>"$tmp/error"; then
+    echo "Manual installer accepted a managed package" >&2
+    exit 1
+fi
+grep -F 'catalog package' "$tmp/error"
+
 echo corrupt >> "$RELEASE_DIR/$(basename "$bundle")"
 if sh install.sh --plugins-dir "$tmp/plugins" 2>"$tmp/error"; then
     echo "Installer accepted a corrupt release" >&2

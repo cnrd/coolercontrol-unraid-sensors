@@ -17,6 +17,11 @@ CoolerControl controls the fans.
 These instructions assume Unraid 6.12 or 7.x, CoolerControl 5.2 or newer
 running in Docker, and an x86_64 host.
 
+**Catalog status:** Unraid Sensors is awaiting its first catalog submission.
+Use the manual installer below for now. If a release offers two downloads,
+`-x86_64.tar.gz` is for manual installation and `-x86_64-musl.tar.gz` is
+for CoolerControl's package manager. Both contain the same static binary.
+
 ### 1. Install the plugin
 
 In the Unraid terminal, run the following command. If your CoolerControl
@@ -35,8 +40,9 @@ again and restart CoolerControl.
 <details>
 <summary>Install from a downloaded release</summary>
 
-Download `install.sh` from this repository and the `.tar.gz` and `.sha256`
-files from the same [release](https://github.com/cnrd/coolercontrol-unraid-sensors/releases).
+Download `install.sh` from this repository and the `-x86_64.tar.gz` and
+`-x86_64.tar.gz.sha256` files from the same
+[release](https://github.com/cnrd/coolercontrol-unraid-sensors/releases).
 Keep all three files together. From that directory, run the following,
 substituting the version you downloaded:
 
@@ -60,7 +66,8 @@ Edit the CoolerControl container in Unraid and add this path mapping:
 
 This directory includes `var.ini`, which contains registration and session
 data. Mount it only into a trusted container. The plugin reads a limited
-set of array and polling fields from that file.
+set of array and polling fields from that file. A catalog install also
+requires this read-only mapping.
 
 ### 3. Verify the installation
 
@@ -109,9 +116,11 @@ not mean the disk is asleep.
 
 ## Configuration
 
-Use **Plugins → unraid-sensors** to edit settings, or copy
-[`config-example.json`](plugin-files/config-example.json) to `config.json`
-beside the plugin executable. The plugin reloads changes automatically.
+Use **Plugins → unraid-sensors** to edit settings. For a manual install,
+you can also copy [`config-example.json`](plugin-files/config-example.json)
+to `config.json` beside the executable. Managed packages keep `config.json`
+in the state directory provided by CoolerControl. The plugin reloads changes
+automatically.
 
 By default, the plugin includes data, parity, and unassigned disks. It
 excludes cache disks, flash devices, and USB drives. Use `type_policies`
@@ -137,9 +146,9 @@ inclusion of a disk.** CoolerControl discovers the sensor list at startup.
 - **Missing disks:** Check the read-only mount, array state, and excluded
   disks in the plugin page. If the array started after CoolerControl,
   restart CoolerControl.
-- **Plugin page cannot load data:** Check the container logs for a port
-  conflict on `127.0.0.1:8797`. The plugin uses this port inside the
-  container. You do not need to publish it on the host.
+- **Plugin page cannot load data:** Check the container logs for proxy
+  errors. Manual installs use `127.0.0.1:8797` inside the container.
+  Managed packages use a private Unix socket. Neither needs a published port.
 
 Disk IDs may contain serial numbers. Redact them from logs, screenshots,
 and configuration files before sharing them in an issue.
@@ -159,9 +168,10 @@ For UI changes, run `make ui-sync` to regenerate the embedded script and
 `make test-ui` to run the Node.js tests. See the
 [browser integration tests](tests/integration/README.md) for Playwright setup.
 
-`make release-bundle` builds a static x86_64 musl binary and writes the
-bundle and checksum to `dist/`. It requires Rustup, a musl toolchain,
-Node.js, and GNU tar.
+`make release-bundle` builds a static x86_64 musl binary and writes both
+bundles and their checksums to `dist/`. It requires Rustup, a musl toolchain,
+Node.js, and GNU tar. See [releasing and catalog submission](CONTRIBUTING.md#releasing-and-catalog-submission)
+for validation and packaging instructions.
 
 ## License
 

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Managed CoolerControl package for `x86_64-musl` with a version 2 manifest,
+  separate configuration storage, and private Unix sockets for gRPC and
+  the UI proxy. The manual installer retains its own `x86_64` bundle.
+- Catalog validation and listing generation for release maintainers.
+
 ### Fixed
 
 - The installer now downloads the published `x86_64` bundle and checksum.

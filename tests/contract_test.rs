@@ -21,7 +21,7 @@ use unraid_sensors::device_service::v1::device_service_client::DeviceServiceClie
 use unraid_sensors::device_service::v1::device_service_server::DeviceServiceServer;
 use unraid_sensors::device_service::v1::{
     EnableManualFanControlRequest, FixedDutyRequest, HealthRequest, LightingRequest,
-    ListDevicesRequest, ResetChannelRequest, StatusRequest, StatusResponse,
+    ListDevicesRequest, ResetChannelRequest, ShutdownRequest, StatusRequest, StatusResponse,
 };
 use unraid_sensors::models::v1;
 use unraid_sensors::service::{DISKS_DEVICE_ID, PluginService, VIRTUAL_DEVICE_ID};
@@ -37,6 +37,77 @@ fn fixture(name: &str) -> String {
 
 fn fixture_bytes(name: &str) -> Vec<u8> {
     std::fs::read(format!("{FIXTURES}/{name}")).unwrap()
+}
+
+#[tokio::test]
+async fn managed_package_uses_private_sockets_and_separate_config() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct Plugin(std::process::Child);
+    impl Drop for Plugin {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let runtime = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    std::fs::write(state.path().join("config.json"), r#"{"standby_temp":7}"#).unwrap();
+    let device = runtime.path().join("device.sock");
+    let proxy = runtime.path().join("proxy.sock");
+    // Both paths can survive an unclean exit.
+    drop(UnixListener::bind(&device).unwrap());
+    drop(UnixListener::bind(&proxy).unwrap());
+    let mut plugin = Plugin(
+        std::process::Command::new(env!("CARGO_BIN_EXE_unraid-sensors"))
+            .arg("--package")
+            .env("CC_PLUGIN_RUNTIME_DIR", runtime.path())
+            .env("CC_PLUGIN_STATE_DIR", state.path())
+            .arg("--disks-ini")
+            .arg(format!("{FIXTURES}/disks_normal.ini"))
+            .arg("--var-ini")
+            .arg(format!("{FIXTURES}/var_normal.ini"))
+            .arg("--devs-ini")
+            .arg(format!("{FIXTURES}/devs_unassigned.ini"))
+            .spawn()
+            .unwrap(),
+    );
+    let mut client = connect(&device).await;
+    let status = client
+        .status(StatusRequest {
+            device_id: DISKS_DEVICE_ID.into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(temp_values(&status)["SYNTHDATA_A0000000001"], 7.0);
+
+    let mut stream = tokio::net::UnixStream::connect(&proxy).await.unwrap();
+    stream
+        .write_all(b"GET /config HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+    let data: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(data["config"]["standby_temp"], 7.0);
+
+    client.shutdown(ShutdownRequest {}).await.unwrap();
+    drop(client);
+    for _ in 0..100 {
+        if let Some(status) = plugin.0.try_wait().unwrap() {
+            assert!(status.success());
+            assert!(!device.exists() && !proxy.exists());
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("managed plugin did not shut down");
 }
 
 /// A running plugin: fixture files, collector, gRPC server, connected client.
