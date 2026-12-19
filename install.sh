@@ -15,8 +15,7 @@
 #                       container's config volume on the host, e.g.
 #                       /mnt/user/appdata/coolercontrol/plugins
 #   --version X.Y.Z     Release version to install (default: latest).
-#   --target TARGET     Build target, e.g. x86_64-unknown-linux-musl
-#                       (default: auto-detected static musl target).
+#   --target TARGET     Release architecture, e.g. x86_64 (auto-detected).
 #   --bundle FILE       Install from a local release tarball instead of
 #                       downloading (offline/air-gapped installs). If a
 #                       matching FILE.sha256 exists, it is verified.
@@ -53,8 +52,8 @@ Options:
                       container's config volume on the host, e.g.
                       /mnt/user/appdata/coolercontrol/plugins
   --version X.Y.Z     Release version to install (default: latest).
-  --target TARGET     Build target, e.g. x86_64-unknown-linux-musl
-                      (default: auto-detected static musl target).
+  --target TARGET     Release architecture (default: uname -m).
+                      Currently available: x86_64.
   --bundle FILE       Install from a local release tarball instead of
                       downloading. A matching FILE.sha256 is verified when
                       present.
@@ -89,14 +88,6 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# Auto-detect the static musl target for this architecture.
-case "$(uname -m)" in
-    x86_64) DEFAULT_TARGET="x86_64-unknown-linux-musl" ;;
-    aarch64 | arm64) DEFAULT_TARGET="aarch64-unknown-linux-musl" ;;
-    *) die "unsupported architecture: $(uname -m)" ;;
-esac
-TARGET="${TARGET:-$DEFAULT_TARGET}"
-
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 
@@ -112,7 +103,7 @@ verify_checksum() {
         (cd "$(dirname "$tarball")" && shasum -a 256 -c "$(basename "$checksum")" >/dev/null) ||
             die "checksum verification failed"
     else
-        echo "warning: no sha256 tool found; skipping checksum verification" >&2
+        die "sha256sum or shasum is required to verify the bundle"
     fi
 }
 
@@ -133,6 +124,10 @@ if [ -n "$BUNDLE" ]; then
     fi
 else
     command -v curl >/dev/null 2>&1 || die "curl is required"
+
+    # Match the architecture suffix produced by make release-bundle.
+    TARGET="${TARGET:-$(uname -m)}"
+    [ "$TARGET" = x86_64 ] || die "unsupported architecture: $TARGET (available: x86_64)"
 
     # Resolve the latest release version when none was given.
     if [ -z "$VERSION" ]; then

@@ -1,188 +1,169 @@
-# unraid-sensors
+# Unraid Sensors for CoolerControl
 
-A [CoolerControl](https://coolercontrol.org) **device plugin** that exposes
-Unraid's native storage sensor data — disk temperatures, standby state and
-array cooling demand — without ever polling physical disks.
+Use Unraid disk temperatures, parity activity, and array state in
+[CoolerControl](https://coolercontrol.org) fan profiles without waking
+sleeping drives.
 
-- **Unraid stays the authority.** The plugin only reads what emhttpd already
-  wrote to `/var/local/emhttp/{disks.ini,var.ini,devs.ini}`.
-- **CoolerControl stays in charge of cooling.** The plugin is sensors-only;
-  every fan-control RPC returns `Unimplemented`. Fan discovery, calibration,
-  curves, PWM control, monitoring and alerts remain CoolerControl's job.
-- **Sleeping disks stay asleep.** No smartctl, no hdparm, no drivetemp, no
-  `/dev` access. Reading emhttpd's state files cannot wake a drive.
+The plugin reads the state files Unraid already maintains in
+`/var/local/emhttp`. It never opens a disk, runs SMART queries, or changes
+fan speeds. Unraid controls how often temperatures are measured.
+CoolerControl controls the fans.
 
-## What it exposes
+[Download the latest release](https://github.com/cnrd/coolercontrol-unraid-sensors/releases/latest)
+· [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
-The plugin is a **generic sensor provider**: it exposes Unraid's storage data
-independently and leaves all cooling policy (aggregation, curves, parity
-overrides) to CoolerControl's native mechanisms — Mix custom sensors, graph /
-mix / overlay profiles.
+## Install on Unraid
 
-Two gRPC devices:
+These instructions assume Unraid 6.12 or 7.x, CoolerControl 5.2 or newer
+running in Docker, and an x86_64 host.
 
-| Device | Sensors |
-|---|---|
-| **Unraid Storage** (`unraid-disks`) | One temperature sensor per included disk, keyed by the stable Unraid disk id (model/serial), labeled `slot · type · device`. |
-| **Unraid State (synthetic)** (`unraid-virtual`) | `parity-state` and `array-state`: pure state encodings (0 = off/inactive/stopped, 100 = on/active/running), every label marked synthetic. Unknown states are **omitted**, so CoolerControl's native failsafe is conservative. Independent of physical disk temperatures. |
+### 1. Install the plugin
 
-Per-disk states (encoded in the per-disk sensor values; rich state —
-active/standby/waking/unavailable, role, activity — is also shown in the
-plugin UI and data proxy):
-
-- **Active** → measured temperature.
-- **Standby** (`spundown=1`, a *known* state) → configurable synthetic
-  sentinel (default 0 °C, matching CoolerControl's Drive Power State
-  convention).
-- **Waking** (observed standby→active transition, bounded grace window) →
-  sentinel held; the pre-standby reading is never reused.
-- **Unavailable** (unknown temperature) → the sensor is **omitted**, so
-  CoolerControl's own failsafe (100 °C after 8 stale polls) applies. Nothing
-  is ever fabricated, and unavailable is never mapped to standby.
-
-Typical CoolerControl-native uses (configured by the user, not the plugin):
-
-- Hottest disk → **Mix custom sensor** (Maximum) over the disk sensors.
-- Parity override → **graph profile keyed on `parity-state`** (0 = inactive,
-  100 = active), combined via a **Mix profile (Maximum)** with the
-  disk-temperature profile; the parity profile's own shape sets the duty
-  ceiling.
-- Sensor/data failures → CoolerControl's per-sensor failsafe (omitted sensors
-  report 100 °C after 8 stale polls).
-
-## Safety properties
-
-- Read-only file access; runs unprivileged (`cc-plugin-user`); writes nothing.
-- `var.ini` contains secrets (CSRF token, registration data): the parser uses
-  an explicit allowlist; no raw content is ever logged or exposed.
-- Malformed, missing or partial state files degrade to "unavailable" — never
-  to zero, never to a guess.
-- A crashed or unavailable plugin is isolated: CoolerControl's per-sensor
-  failsafe drives curves *up*, never down, and the plugin auto-recovers
-  (OpenRC/systemd supervision).
-
-## Known limitation: frozen sensor inventory
-
-CoolerControl fetches a device plugin's device/sensor list **once** at daemon
-start. Disk add/remove/replace (or starting the daemon before the array)
-therefore requires a **CoolerControl restart** to refresh the sensor list.
-The plugin logs a loud notice when it detects inventory changes; failsafes
-keep fans safe in the meantime. An upstream feature request for dynamic
-device-list refresh is planned.
-
-## Installation (CoolerControl in Docker on Unraid)
-
-Requirements: CoolerControl 5.2+ (official `coolercontrol/coolercontrold`
-image), Unraid 6.12+/7.x.
-
-### Option A: install script
+In the Unraid terminal, run the following command. If your CoolerControl
+container maps `/etc/coolercontrol` to a different host directory, use the
+`plugins` subdirectory of that directory instead.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/cnrd/coolercontrol-unraid-sensors/main/install.sh \
   | sh -s -- --plugins-dir /mnt/user/appdata/coolercontrol/plugins
 ```
 
-The script downloads the latest release, verifies its sha256, and installs
-into the given plugins directory (the CoolerControl config volume on Unraid;
-`/etc/coolercontrol/plugins` by default for native installs). It never
-overwrites an existing `config.json`. Then continue with step 3 below.
+The installer downloads the latest release, verifies its SHA-256 checksum,
+and preserves any existing `config.json`. To update, run the same command
+again and restart CoolerControl.
 
-### Option B: manual
+<details>
+<summary>Install from a downloaded release</summary>
 
-1. **Download** the release bundle for your architecture
-   (`unraid-sensors-<version>-x86_64.tar.gz`; static musl binary — also runs
-   in Alpine-based images). An aarch64 bundle is planned; the installer
-   already auto-detects the target.
+Download `install.sh` from this repository and the `.tar.gz` and `.sha256`
+files from the same [release](https://github.com/cnrd/coolercontrol-unraid-sensors/releases).
+Keep all three files together. From that directory, run the following,
+substituting the version you downloaded:
 
-2. **Copy the plugin folder** into the CoolerControl config volume:
+```sh
+sh install.sh --bundle unraid-sensors-0.3.1-x86_64.tar.gz \
+  --plugins-dir /mnt/user/appdata/coolercontrol/plugins
+```
 
-   ```sh
-   mkdir -p /mnt/user/appdata/coolercontrol/plugins
-   tar -xzf unraid-sensors-*-x86_64.tar.gz -C /mnt/user/appdata/coolercontrol/plugins
-   chmod 755 /mnt/user/appdata/coolercontrol/plugins/unraid-sensors/unraid-sensors
-   ```
+For local bundles, the installer verifies the checksum when the matching
+`.sha256` file is present.
 
-   (Inside the container this is `/etc/coolercontrol/plugins/unraid-sensors`,
-   where the daemon discovers and supervises it.)
+</details>
 
-3. **Add one read-only path mapping** to the CoolerControl container:
+### 2. Give CoolerControl read-only access to Unraid state
 
-   | Config Type | Path | Map as | Access |
-   |---|---|---|---|
-   | Path | `/var/local/emhttp` | `/var/local/emhttp` | Read only |
+Edit the CoolerControl container in Unraid and add this path mapping:
 
-4. **Restart the container.** Verify:
-   - CoolerControl → Plugins shows `unraid-sensors` running;
-   - devices **Unraid Storage** and **Unraid State (synthetic)** appear;
-   - `docker logs coolercontrold 2>&1 | grep cc-plugin-unraid-sensors` is clean.
+| Host path | Container path | Access mode |
+|---|---|---|
+| `/var/local/emhttp` | `/var/local/emhttp` | Read Only |
 
-5. **Build fan profiles** in CoolerControl referencing the disk sensors and
-   the synthetic state sensors (see "What it exposes" above for the
-   native-mechanism patterns: Mix custom sensors, graph/mix profiles).
+This directory includes `var.ini`, which contains registration and session
+data. Mount it only into a trusted container. The plugin reads a limited
+set of array and polling fields from that file.
 
-The plugin ships a **UI page** (CoolerControl → Plugins → unraid-sensors):
-live disk inventory and states, synthetic state-sensor readout,
-parity/polling status, excluded-disk diagnostics, inventory-change notices,
-and a configuration editor that loads the plugin's *effective* config,
-validates before saving, and confirms application. It reads data through
-CoolerControl's plugin data proxy (read-only JSON on `127.0.0.1:8797`,
-session-authenticated, loopback only; `--http-port 0` disables it).
+### 3. Verify the installation
 
-Optional configuration: copy `config-example.json` to `config.json` next to
-the binary (or edit it in the plugin UI), then restart the container.
+Apply the container changes and restart CoolerControl with the array
+started. Open **Plugins → unraid-sensors** to check disk readings and
+excluded disks. Two devices should appear in CoolerControl:
 
-> **Migrating from a custom fan-control User Script?** The plugin replaces
-> the script's *sensor* role; CoolerControl replaces its *control* role.
-> Disable the User Script **before** enabling CoolerControl profiles — two
-> writers on the same PWM files would fight.
+| Device | What it reports |
+|---|---|
+| **Unraid Storage** | One temperature sensor per included disk. |
+| **Unraid State (synthetic)** | `parity-state` and `array-state`, encoded as 0 or 100 so they can drive fan profiles. |
 
-> `drivetemp` is **not** needed and should stay unloaded: it can interfere
-> with disk spin-down (see CoolerControl's Unraid docs).
+## Set up fan profiles
+
+**Start with the hottest disk.** Create a Mix custom sensor using the
+**Maximum** function and select the disk temperatures from **Unraid Storage**.
+Use that sensor as the temperature source for a Graph profile. Choose a
+minimum fan speed that provides enough airflow when all disks are asleep.
+
+**Increase airflow during parity checks.** Create a second Graph profile
+using `parity-state`. Set the duty you want at 0 and 100. Combine both
+profiles in a Mix profile using **Maximum** so the hotter disks can still
+request more airflow.
+
+The state values represent conditions, not measured temperatures:
+
+| Sensor | 0 | 100 |
+|---|---|---|
+| `parity-state` | No operation | Check, repair, reconstruction, or clear in progress, including paused operations |
+| `array-state` | Array stopped | Array running |
+
+Keep these two sensors out of the hottest-disk calculation. If another
+script controls the same fans, disable it before assigning the profiles.
+
+## How disk readings work
+
+| Disk state | Reported value |
+|---|---|
+| Active | Latest temperature reported by Unraid. |
+| Standby | `standby_temp` (default 0 °C). |
+| Waking | `standby_temp` until a measurement arrives or the wake grace period expires. |
+| Unavailable | Reading omitted so CoolerControl can apply its sensor failsafe. |
+
+Unknown array and parity states are also omitted. A missing reading does
+not mean the disk is asleep.
 
 ## Configuration
 
-See [`plugin-files/config-example.json`](plugin-files/config-example.json).
-Key options:
+Use **Plugins → unraid-sensors** to edit settings, or copy
+[`config-example.json`](plugin-files/config-example.json) to `config.json`
+beside the plugin executable. The plugin reloads changes automatically.
 
-| Option | Default | Meaning |
+By default, the plugin includes data, parity, and unassigned disks. It
+excludes cache disks, flash devices, and USB drives. Use `type_policies`
+to change a category or `disk_policies` to override a single disk by its
+Unraid ID. An explicit per-disk setting takes precedence, including for USB.
+
+| Setting | Default | Purpose |
 |---|---|---|
-| `refresh_interval_seconds` | 5 | How often the state files are re-read. |
-| `standby_temp` | 0.0 | Synthetic sentinel for known-standby/waking disks. |
-| `type_policies` | Data/Parity/Unassigned include; Cache/Flash exclude | Per-type inclusion. |
-| `disk_policies` | `{}` | Per-disk overrides keyed by stable Unraid id. |
-| `stale_after_seconds` | 900 | `disks.ini` untouched this long *while disks are active* → health WARNING (a sleeping array never triggers it). |
-| `wake_grace_seconds` | null (derived: `poll_attributes + 15`) | Bounded standby→waking window. |
+| `refresh_interval_seconds` | `5` | How often to reread Unraid's files. This does not change Unraid's polling interval. |
+| `standby_temp` | `0.0` | Value in °C for sleeping and waking disks. |
+| `wake_grace_seconds` | `null` | Use Unraid's polling interval plus the margin below, or set a fixed number of seconds. |
+| `wake_grace_margin_seconds` | `15` | Extra time for Unraid to publish a reading after wake-up. |
+| `stale_after_seconds` | `900` | Warn if `disks.ini` stops changing while disks are active. |
 
-An invalid `config.json` never breaks the plugin: the last-good config is
-kept and the error surfaces in health/logs.
+**Restart CoolerControl after adding, removing, replacing, or changing the
+inclusion of a disk.** CoolerControl discovers the sensor list at startup.
 
-## Development
+## Troubleshooting
+
+- **Plugin missing:** Check that `/etc/coolercontrol/plugins/unraid-sensors/`
+  inside the container contains `manifest.toml` and the executable
+  `unraid-sensors`.
+- **Missing disks:** Check the read-only mount, array state, and excluded
+  disks in the plugin page. If the array started after CoolerControl,
+  restart CoolerControl.
+- **Plugin page cannot load data:** Check the container logs for a port
+  conflict on `127.0.0.1:8797`. The plugin uses this port inside the
+  container. You do not need to publish it on the host.
+
+Disk IDs may contain serial numbers. Redact them from logs, screenshots,
+and configuration files before sharing them in an issue.
+
+## Build and test
+
+Install Rust 1.88 or newer and `protoc`. The Rust tests use synthetic
+fixtures and run without an Unraid server.
 
 ```sh
-make build   # cargo build --release
-make test    # unit + gRPC contract tests (sanitized fixtures)
-make lint    # fmt --check + clippy -D warnings
-make run     # show CLI help
+make build
+make test
+make lint
 ```
 
-- Rust ≥ 1.88, `protoc` (protobuf-compiler) for the build script.
-- Tests run entirely against sanitized fixtures in `tests/fixtures/` — no
-  Unraid server, no disks, no network needed.
-- Fixtures must never contain real serials, tokens or registration data;
-  `var.ini` fixtures include *fake* secrets to prove the allowlist parser
-  drops them.
-- Protocol definitions are vendored under `proto/` from
-  [cc-plugins](https://gitlab.com/coolercontrol/cc-plugins).
+For UI changes, run `make ui-sync` to regenerate the embedded script and
+`make test-ui` to run the Node.js tests. See the
+[browser integration tests](tests/integration/README.md) for Playwright setup.
 
-## Roadmap
-
-- [x] Phase 0/1: core plugin, state machine, contract tests (v0.1.0)
-- [x] Phase 2: release bundle, install script, plugin UI page + data proxy (v0.2.0)
-- [x] Independent-review remediation + generic-sensor-provider pivot (v0.3.0)
-- [ ] Phase 3: soak and failure drills on Unraid hardware
-- [ ] Phase 4: CoolerControl plugin-catalog listing, CA template PR,
-      upstream dynamic-inventory feature request, aarch64 bundle
+`make release-bundle` builds a static x86_64 musl binary and writes the
+bundle and checksum to `dist/`. It requires Rustup, a musl toolchain,
+Node.js, and GNU tar.
 
 ## License
 
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+[GPL-3.0-or-later](LICENSE). The CoolerControl protocol definitions in
+[`proto/`](proto/) come from [cc-plugins](https://gitlab.com/coolercontrol/cc-plugins).
