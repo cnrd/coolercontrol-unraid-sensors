@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# CoolerControl service plugin manifest.
+# Docs: https://gitlab.com/coolercontrol/cc-plugins
+
+# The unique name to register the service under. *required
+id = "unraid-sensors"
+
+# The service type. Either "device" or "integration". *required
+type = "device"
+
+# The version of your plugin that will be displayed in the UI.
+version = "0.2.0"
+
+# Homepage URL linked in the UI.
+url = "https://github.com/cnrd/coolercontrol-unraid-sensors"
+
+description = "Exposes Unraid's native storage sensors (disk temperatures, standby state, array cooling demand) read-only from emhttpd state files. Never polls disks, never wakes drives, never controls fans."
+
+# Service connection address: Unix domain socket (kernel-scoped to this
+# machine, no TLS/auth needed). /tmp is used because the default /run path
+# requires privileged access; this plugin is unprivileged.
+address = "/tmp/unraid-sensors.sock"
+
+# Path to the service executable, relative to this plugin's folder.
+executable = "unraid-sensors"
+
+# Run as the unprivileged cc-plugin-user: the state files are world-readable
+# and the plugin writes nothing.
+privileged = false
+
+# Plugin data proxy: the plugin serves a read-only JSON snapshot on
+# 127.0.0.1:8797 for its UI page (daemon-reverse-proxied, session
+# authenticated). The port must match --http-port (the default).
+[proxy]
+enabled = true
+port = 8797

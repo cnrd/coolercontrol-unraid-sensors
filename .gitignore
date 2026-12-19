@@ -1,0 +1,5 @@
+/target
+/dist
+*.o
+*.sock
+/.local/

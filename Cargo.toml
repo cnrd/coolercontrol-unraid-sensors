@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "unraid-sensors"
+version = "0.2.0"
+description = "CoolerControl device plugin exposing Unraid storage sensors (read-only, no disk polling)"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/cnrd/coolercontrol-unraid-sensors"
+readme = "README.md"
+rust-version = "1.88.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+env_logger = "0.11"
+log = "0.4"
+prost = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = [
+    "macros",
+    "rt-multi-thread",
+    "signal",
+    "time",
+    "net",
+    "io-util",
+    "sync",
+    "fs",
+] }
+tokio-stream = "0.1"
+tokio-util = "0.7"
+tonic = "0.14"
+tonic-prost = "0.14"
+
+[build-dependencies]
+# BUILD DEPENDENCY: `protobuf-compiler` (protoc) required
+tonic-prost-build = "0.14"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+strip = "symbols"
+opt-level = 3
+lto = "fat"
+codegen-units = 1

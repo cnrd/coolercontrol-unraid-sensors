@@ -1,0 +1,23 @@
+{
+  "refresh_interval_seconds": 5,
+  "stale_after_seconds": 900,
+  "standby_temp": 0.0,
+  "wake_grace_seconds": null,
+  "wake_grace_margin_seconds": 15,
+  "type_policies": {
+    "Data": "include",
+    "Parity": "include",
+    "Cache": "exclude",
+    "Flash": "exclude",
+    "Unassigned": "include"
+  },
+  "disk_policies": {},
+  "virtual": {
+    "max_temp_enabled": true,
+    "demand_enabled": true,
+    "parity_floor": 50.0,
+    "parity_max": 60.0,
+    "sensor_failure_temp": 100.0,
+    "array_stopped_temp": 0.0
+  }
+}

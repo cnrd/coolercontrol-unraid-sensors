@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Unraid Sensors</title>
+<script src="/plugins/lib/cc-plugin-lib.js"></script>
+<style>
+  body { margin: 0; font-family: sans-serif; }
+  .page { padding: 1rem; display: flex; flex-direction: column; gap: 1rem; }
+  .card { border-radius: 0.5rem; padding: 1rem; }
+  .row { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 0.75rem; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+  th, td { text-align: left; padding: 0.35rem 0.5rem; }
+  .badge { display: inline-block; padding: 0.1rem 0.5rem; border-radius: 999px;
+           font-size: 0.75rem; font-weight: 600; }
+  .label { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; }
+  .value { font-size: 1.25rem; font-weight: 600; }
+  input[type="number"], select { width: 7rem; padding: 0.25rem 0.4rem; border-radius: 0.35rem;
+           border: 1px solid rgb(var(--colors-border-one, 60 65 75));
+           background: rgb(var(--colors-bg-one, 27 30 35));
+           color: rgb(var(--colors-text-color, 230 230 230)); }
+  button { padding: 0.4rem 1rem; border-radius: 0.4rem; border: none; cursor: pointer;
+           background: rgb(var(--colors-accent, 66 135 245)); color: #fff; font-weight: 600; }
+  button.secondary { background: transparent; border: 1px solid rgb(var(--colors-border-one, 60 65 75));
+           color: rgb(var(--colors-text-color, 230 230 230)); }
+  .notice { border-radius: 0.4rem; padding: 0.6rem 0.8rem; font-size: 0.9rem; }
+  .muted { color: rgb(var(--colors-text-color-secondary, 150 155 165)); font-size: 0.85rem; }
+  details summary { cursor: pointer; }
+  .ok { background: rgb(var(--colors-success, 46 160 67) / 0.2); color: rgb(var(--colors-success, 46 160 67)); }
+  .warn { background: rgb(var(--colors-warning, 210 153 34) / 0.2); color: rgb(var(--colors-warning, 210 153 34)); }
+  .err { background: rgb(var(--colors-error, 218 54 51) / 0.2); color: rgb(var(--colors-error, 218 54 51)); }
+  .info { background: rgb(var(--colors-info, 56 139 253) / 0.2); color: rgb(var(--colors-info, 56 139 253)); }
+  .neutral { background: rgb(var(--colors-border-one, 60 65 75) / 0.4); }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <div class="card bg-bg-two row" style="justify-content: space-between;">
+    <div>
+      <div class="value" id="title">Unraid Sensors</div>
+      <div class="muted" id="subtitle">loading…</div>
+    </div>
+    <div class="row">
+      <span class="badge neutral" id="health-badge">…</span>
+      <label class="muted"><input type="checkbox" id="auto-refresh"> auto-refresh (5s)</label>
+      <button class="secondary" id="refresh-btn">Refresh</button>
+    </div>
+  </div>
+
+  <div id="notices"></div>
+
+  <div class="card bg-bg-two">
+    <div class="label muted" style="margin-bottom:0.5rem;">Array state</div>
+    <div class="grid" id="array-state"></div>
+  </div>
+
+  <div class="card bg-bg-two">
+    <div class="label muted" style="margin-bottom:0.5rem;">Virtual sensors (synthetic — not physical measurements)</div>
+    <div class="grid" id="virtual-sensors"></div>
+  </div>
+
+  <div class="card bg-bg-two">
+    <div class="label muted" style="margin-bottom:0.5rem;">Disks
+      <label class="muted" style="margin-left:1rem;"><input type="checkbox" id="show-ids"> show disk IDs (contain serials)</label>
+    </div>
+    <div id="disk-table"></div>
+    <details style="margin-top:0.75rem;">
+      <summary class="muted" id="excluded-summary">Excluded disks</summary>
+      <div id="excluded-table" style="margin-top:0.5rem;"></div>
+    </details>
+  </div>
+
+  <div class="card bg-bg-two">
+    <div class="label muted" style="margin-bottom:0.5rem;">Configuration</div>
+    <div class="muted" style="margin-bottom:0.75rem;">
+      Changes apply on the plugin's next refresh tick. Sensor-set changes
+      (disks added/removed, policy changes) additionally require restarting
+      CoolerControl, which fetches a device plugin's sensors once at startup.
+    </div>
+    <div class="grid" id="config-form"></div>
+    <div class="row" style="margin-top:1rem;">
+      <button id="save-btn">Save configuration</button>
+      <span id="save-status" class="muted"></span>
+    </div>
+  </div>
+
+</div>
+
+<script>
+"use strict";
+
+const NUMBER_FIELDS = [
+  { section: "general", key: "refresh_interval_seconds", label: "Refresh interval (s)", min: 1, max: 300 },
+  { section: "general", key: "stale_after_seconds", label: "Stale warning after (s)", min: 60, max: 86400 },
+  { section: "general", key: "standby_temp", label: "Standby sentinel (°C)", min: -50, max: 200, step: 0.5 },
+  { section: "general", key: "wake_grace_margin_seconds", label: "Wake grace margin (s)", min: 0, max: 3600 },
+  { section: "virtual", key: "parity_floor", label: "Parity demand floor (°C)", min: -50, max: 200, step: 0.5 },
+  { section: "virtual", key: "parity_max", label: "Parity demand cap (°C)", min: -50, max: 200, step: 0.5 },
+  { section: "virtual", key: "sensor_failure_temp", label: "Sensor failure demand (°C)", min: -50, max: 200, step: 0.5 },
+  { section: "virtual", key: "array_stopped_temp", label: "Array stopped demand (°C)", min: -50, max: 200, step: 0.5 },
+];
+const BOOL_FIELDS = [
+  { section: "virtual", key: "max_temp_enabled", label: "Expose max-active-disk-temp" },
+  { section: "virtual", key: "demand_enabled", label: "Expose array-cooling-demand" },
+];
+const TYPES = ["Data", "Parity", "Cache", "Flash", "Unassigned"];
+
+let snapshot = null;
+let config = null;
+let autoTimer = null;
+
+function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+
+function badge(text, kind) {
+  return `<span class="badge ${kind}">${esc(text)}</span>`;
+}
+
+function stateBadge(state) {
+  switch (state) {
+    case "valid": return badge("active", "ok");
+    case "standby": return badge("standby", "info");
+    case "waking": return badge("waking", "warn");
+    case "unavailable": return badge("unavailable", "err");
+    default: return badge(state ?? "?", "neutral");
+  }
+}
+
+function healthBadge(health) {
+  switch (health) {
+    case "ok": return badge("healthy", "ok");
+    case "warning": return badge("warning", "warn");
+    case "error": return badge("error", "err");
+    default: return badge("unknown", "neutral");
+  }
+}
+
+function renderNotices() {
+  const notices = [];
+  if (!snapshot) {
+    notices.push(["err", "No data from the plugin. Is it running? (proxy port must match the manifest)"]);
+  } else {
+    if (snapshot.inventory_notice) notices.push(["warn", snapshot.inventory_notice]);
+    if (snapshot.stale_warning) notices.push(["warn", "Stale data: " + snapshot.stale_warning]);
+    if (snapshot.config_error) notices.push(["err", "Config error (last-good config kept): " + snapshot.config_error]);
+    if (snapshot.inventory_error) notices.push(["err", "Inventory invalid: " + snapshot.inventory_error]);
+    if (snapshot.health_detail && snapshot.health !== "ok") {
+      notices.push([snapshot.health === "error" ? "err" : "warn", esc(snapshot.health_detail)]);
+    }
+  }
+  document.getElementById("notices").innerHTML = notices
+    .map(([kind, text]) => `<div class="notice ${kind}" style="margin-bottom:0.5rem;">${text}</div>`)
+    .join("");
+}
+
+function renderHeader() {
+  const healthEl = document.getElementById("health-badge");
+  const subtitle = document.getElementById("subtitle");
+  if (!snapshot) {
+    healthEl.outerHTML = healthBadge("unknown").replace('class="badge', 'id="health-badge" class="badge');
+    subtitle.textContent = "plugin data unavailable";
+    return;
+  }
+  healthEl.outerHTML = healthBadge(snapshot.health)
+    .replace('class="badge', 'id="health-badge" class="badge');
+  subtitle.textContent =
+    `${snapshot.plugin} v${snapshot.version} · ` +
+    `updated ${new Date(snapshot.generated_at_unix * 1000).toLocaleTimeString()}`;
+}
+
+function renderArrayState() {
+  const el = document.getElementById("array-state");
+  if (!snapshot) { el.innerHTML = ""; return; }
+  const cells = [
+    ["Parity / md operation", snapshot.parity_active
+      ? badge("running", "warn") : badge("idle", "neutral")],
+    ["SMART polling", snapshot.poll_attributes != null
+      ? (snapshot.poll_attributes > 0 ? badge(snapshot.poll_attributes + "s", "ok") : badge("disabled", "warn"))
+      : badge("unknown", "neutral")],
+    ["Array state", badge((snapshot.md_state ?? "?") + " / " + (snapshot.fs_state ?? "?"), "neutral")],
+    ["Data source", snapshot.data_ok
+      ? badge("emhttpd files readable", "ok")
+      : badge("state files unreadable", "err")],
+    ["Disks", `${snapshot.counts.included} included · ${snapshot.counts.unavailable} unavailable · ${snapshot.counts.excluded} excluded`],
+  ];
+  el.innerHTML = cells.map(([label, value]) =>
+    `<div><div class="label muted">${esc(label)}</div><div>${value}</div></div>`).join("");
+}
+
+function renderVirtual() {
+  const el = document.getElementById("virtual-sensors");
+  if (!snapshot) { el.innerHTML = ""; return; }
+  const v = snapshot.virtual_sensors;
+  const reasonKind = { normal: "neutral", parity: "warn", sensor_failure: "err",
+                       data_failure: "err", no_disks: "info" }[v.demand_reason] ?? "neutral";
+  el.innerHTML = `
+    <div><div class="label muted">max-active-disk-temp</div>
+      <div class="value">${v.max_active != null ? esc(v.max_active) + " °C" : "—"}</div></div>
+    <div><div class="label muted">array-cooling-demand</div>
+      <div class="value">${v.demand != null ? esc(v.demand) + " °C" : "—"}</div>
+      <div>${badge(v.demand_reason, reasonKind)}</div></div>`;
+}
+
+function renderDisks() {
+  const tableEl = document.getElementById("disk-table");
+  const excludedEl = document.getElementById("excluded-table");
+  const excludedSummary = document.getElementById("excluded-summary");
+  if (!snapshot) { tableEl.innerHTML = ""; excludedEl.innerHTML = ""; return; }
+  const showIds = document.getElementById("show-ids").checked;
+
+  if (snapshot.disks.length === 0) {
+    tableEl.innerHTML = `<div class="muted">No disks included (array stopped, files unreadable, or all excluded by policy).</div>`;
+  } else {
+    const rows = snapshot.disks.map((disk) => {
+      let temp;
+      if (disk.temperature_kind === "measured") temp = esc(disk.temperature) + " °C";
+      else if (disk.temperature_kind === "sentinel") temp = esc(disk.temperature) + " °C (sentinel)";
+      else temp = "—";
+      const idCell = showIds ? `<td class="muted">${esc(disk.id)}</td>` : "";
+      return `<tr><td>${esc(disk.name)}</td>${idCell}<td>${esc(disk.disk_type)}</td>` +
+        `<td>${esc(disk.device)}</td><td>${esc(disk.source)}</td>` +
+        `<td>${stateBadge(disk.state)}</td><td>${temp}</td></tr>`;
+    }).join("");
+    tableEl.innerHTML = `<table><thead><tr><th>Slot</th>` +
+      (showIds ? "<th>Unraid ID</th>" : "") +
+      `<th>Type</th><th>Device</th><th>Source</th><th>State</th><th>Temperature</th></tr></thead>` +
+      `<tbody>${rows}</tbody></table>`;
+  }
+
+  excludedSummary.textContent = `Excluded disks (${snapshot.excluded.length})`;
+  if (snapshot.excluded.length === 0) {
+    excludedEl.innerHTML = `<div class="muted">None.</div>`;
+  } else {
+    const rows = snapshot.excluded.map((d) =>
+      `<tr><td>${esc(d.name)}</td><td>${esc(d.disk_type)}</td><td class="muted">${esc(d.reason)}</td></tr>`).join("");
+    excludedEl.innerHTML = `<table><thead><tr><th>Slot</th><th>Type</th><th>Reason</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+}
+
+function numberInput(id, value, field) {
+  const step = field.step ?? 1;
+  return `<input type="number" id="${id}" value="${esc(value ?? "")}"
+    min="${field.min}" max="${field.max}" step="${step}">`;
+}
+
+function renderConfigForm() {
+  const el = document.getElementById("config-form");
+  if (!config) { el.innerHTML = `<div class="muted">Configuration unavailable.</div>`; return; }
+  const general = NUMBER_FIELDS.filter((f) => f.section === "general");
+  const virtual = NUMBER_FIELDS.filter((f) => f.section === "virtual");
+  const typePolicies = config.type_policies ?? {};
+  const diskPolicies = config.disk_policies ?? {};
+
+  const sections = [];
+  sections.push(`<div>
+    <div class="label muted" style="margin-bottom:0.4rem;">General</div>
+    ${general.map((f) => `<div class="row" style="margin-bottom:0.4rem;">
+      <label for="cfg-${f.key}" style="flex:1;">${esc(f.label)}</label>
+      ${numberInput("cfg-" + f.key, config[f.key], f)}</div>`).join("")}
+  </div>`);
+
+  sections.push(`<div>
+    <div class="label muted" style="margin-bottom:0.4rem;">Virtual sensors</div>
+    ${BOOL_FIELDS.map((f) => `<div class="row" style="margin-bottom:0.4rem;">
+      <label style="flex:1;"><input type="checkbox" id="cfg-${f.key}"
+        ${config.virtual?.[f.key] !== false ? "checked" : ""}> ${esc(f.label)}</label></div>`).join("")}
+    ${virtual.map((f) => `<div class="row" style="margin-bottom:0.4rem;">
+      <label for="cfg-${f.key}" style="flex:1;">${esc(f.label)}</label>
+      ${numberInput("cfg-" + f.key, config.virtual?.[f.key], f)}</div>`).join("")}
+  </div>`);
+
+  sections.push(`<div>
+    <div class="label muted" style="margin-bottom:0.4rem;">Type policies</div>
+    ${TYPES.map((t) => `<div class="row" style="margin-bottom:0.4rem;">
+      <label for="cfg-type-${t}" style="flex:1;">${esc(t)}</label>
+      <select id="cfg-type-${t}">
+        ${["auto", "include", "exclude"].map((p) =>
+          `<option value="${p}" ${(typePolicies[t] ?? defaultTypePolicy(t)) === p ? "selected" : ""}>${p}</option>`).join("")}
+      </select></div>`).join("")}
+  </div>`);
+
+  // Per-disk policies: one row per disk seen in the current snapshot, plus
+  // any configured overrides for disks not currently present.
+  const knownIds = new Set((snapshot?.disks ?? []).map((d) => d.id));
+  const configuredIds = Object.keys(diskPolicies);
+  const allIds = [
+    ...(snapshot?.disks ?? []).map((d) => ({ id: d.id, name: d.name })),
+    ...configuredIds.filter((id) => !knownIds.has(id)).map((id) => ({ id, name: id })),
+  ];
+  const diskRows = allIds.length === 0
+    ? `<div class="muted">No disks detected yet; overrides can still be configured via config.json.</div>`
+    : allIds.map(({ id, name }) => `<div class="row" style="margin-bottom:0.4rem;">
+        <label for="cfg-disk-${esc(id)}" style="flex:1;" title="${esc(id)}">${esc(name)}
+          <span class="muted">${document.getElementById("show-ids").checked ? esc(id) : ""}</span></label>
+        <select id="cfg-disk-${esc(id)}" data-disk-id="${esc(id)}">
+          ${["auto", "include", "exclude"].map((p) =>
+            `<option value="${p}" ${(diskPolicies[id] ?? "auto") === p ? "selected" : ""}>${p}</option>`).join("")}
+        </select></div>`).join("");
+  sections.push(`<div>
+    <div class="label muted" style="margin-bottom:0.4rem;">Per-disk policies (keyed by stable Unraid ID)</div>
+    ${diskRows}
+  </div>`);
+
+  el.innerHTML = sections.join("");
+}
+
+function defaultTypePolicy(type) {
+  return ["Data", "Parity", "Unassigned"].includes(type) ? "include" : "exclude";
+}
+
+function collectConfig() {
+  const next = structuredClone(config ?? {});
+  for (const field of NUMBER_FIELDS) {
+    const input = document.getElementById("cfg-" + field.key);
+    if (!input) continue;
+    const value = Number(input.value);
+    if (Number.isFinite(value)) {
+      if (field.section === "general") next[field.key] = value;
+      else next.virtual = next.virtual ?? {}, next.virtual[field.key] = value;
+    }
+  }
+  for (const field of BOOL_FIELDS) {
+    const input = document.getElementById("cfg-" + field.key);
+    if (!input) continue;
+    next.virtual = next.virtual ?? {};
+    next.virtual[field.key] = input.checked;
+  }
+  next.type_policies = next.type_policies ?? {};
+  for (const type of TYPES) {
+    const select = document.getElementById("cfg-type-" + type);
+    if (!select) continue;
+    if (select.value === defaultTypePolicy(type)) delete next.type_policies[type];
+    else next.type_policies[type] = select.value;
+  }
+  next.disk_policies = next.disk_policies ?? {};
+  document.querySelectorAll("select[data-disk-id]").forEach((select) => {
+    const id = select.dataset.diskId;
+    if (select.value === "auto") delete next.disk_policies[id];
+    else next.disk_policies[id] = select.value;
+  });
+  if (Object.keys(next.disk_policies).length === 0) delete next.disk_policies;
+  if (Object.keys(next.type_policies).length === 0) delete next.type_policies;
+  return next;
+}
+
+async function loadSnapshot() {
+  try {
+    snapshot = await pluginFetch("/snapshot");
+  } catch (err) {
+    snapshot = null;
+  }
+  renderAll();
+}
+
+function renderAll() {
+  renderHeader();
+  renderNotices();
+  renderArrayState();
+  renderVirtual();
+  renderDisks();
+  renderConfigForm();
+}
+
+runPluginScript(async () => {
+  try {
+    config = (await getPluginConfig()) ?? {};
+  } catch (err) {
+    config = {};
+  }
+  config.virtual = config.virtual ?? {};
+  await loadSnapshot();
+
+  document.getElementById("refresh-btn").addEventListener("click", loadSnapshot);
+  document.getElementById("show-ids").addEventListener("change", () => {
+    renderDisks();
+    renderConfigForm();
+  });
+  document.getElementById("auto-refresh").addEventListener("change", (event) => {
+    if (event.target.checked) {
+      autoTimer = setInterval(loadSnapshot, 5000);
+    } else if (autoTimer) {
+      clearInterval(autoTimer);
+      autoTimer = null;
+    }
+  });
+  document.getElementById("save-btn").addEventListener("click", async () => {
+    const status = document.getElementById("save-status");
+    try {
+      const next = collectConfig();
+      await savePluginConfig(next);
+      config = next;
+      status.textContent = "Saved. Applies on the plugin's next refresh tick.";
+      status.className = "muted";
+    } catch (err) {
+      status.textContent = "Save failed: " + err;
+      status.className = "err";
+    }
+  });
+});
+</script>
+</body>
+</html>
