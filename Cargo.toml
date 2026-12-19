@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 [package]
 name = "unraid-sensors"
-version = "0.2.0"
+version = "0.3.1"
 description = "CoolerControl device plugin exposing Unraid storage sensors (read-only, no disk polling)"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/cnrd/coolercontrol-unraid-sensors"
@@ -38,6 +38,12 @@ tonic-prost-build = "0.14"
 
 [dev-dependencies]
 tempfile = "3"
+# Faithful reproduction of the CoolerControl daemon's plugin-data proxy
+# client stack (hyper http1 over a TCP connection), used by the proxy
+# contract tests.
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 
 [profile.release]
 strip = "symbols"

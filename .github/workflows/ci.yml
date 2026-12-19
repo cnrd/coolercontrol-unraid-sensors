@@ -47,3 +47,41 @@ jobs:
         run: cargo build --locked --release --target x86_64-unknown-linux-musl
       - name: Verify static linkage
         run: file target/x86_64-unknown-linux-musl/release/unraid-sensors | grep -i static
+
+  ui-tests:
+    name: Plugin UI tests (jsdom)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify index.html is in sync with app.js
+        run: node scripts/inline-plugin-ui.mjs --check
+      - name: Run browser-level UI tests
+        run: |
+          cd tests/ui
+          npm install --no-audit --no-fund
+          node --test
+
+  installer-smoke:
+    name: Installer smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax check
+        run: sh -n install.sh
+      - name: Help works
+        run: sh install.sh --help
+      - name: Unknown arguments are rejected
+        run: |
+          if sh install.sh --nope 2>/dev/null; then
+            echo "error: installer accepted an unknown argument" >&2
+            exit 1
+          fi
+      - name: Missing bundle is rejected
+        run: |
+          if sh install.sh --bundle /nonexistent/bundle.tar.gz 2>/dev/null; then
+            echo "error: installer accepted a missing bundle" >&2
+            exit 1
+          fi

@@ -184,6 +184,13 @@ pub(crate) fn build_inventory(
         all.push(candidate);
     }
 
+    // Deterministic sensor identifiers (P3-02): channel keys are assigned in
+    // raw-id order, so the same id set always yields the same keys regardless
+    // of the order the source files happen to list them in. When two distinct
+    // ids sanitize to the same base key, the lexically smaller raw id
+    // deterministically receives the bare key.
+    all.sort_by(|a, b| a.id.cmp(&b.id));
+
     let mut used_keys: HashMap<String, usize> = HashMap::new();
     let mut included = Vec::new();
     let mut excluded = Vec::new();
@@ -572,6 +579,75 @@ temp="*"
         let second = unique_channel_key("Model_SER", &mut used);
         assert_eq!(first, "Model_SER");
         assert_eq!(second, "Model_SER-2");
+    }
+
+    /// P3-02: channel keys must be a deterministic function of the id set,
+    /// never of the order the source files list entries in.
+    fn keys_for(content: &str) -> Vec<(String, String)> {
+        let candidates = candidates_from_sections(&parse_sections(content), DiskSource::Array);
+        let inventory = build_inventory(candidates, vec![], &Config::default()).unwrap();
+        let mut keys: Vec<(String, String)> = inventory
+            .included
+            .iter()
+            .map(|disk| (disk.id.clone(), disk.channel_key.clone()))
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn channel_keys_are_independent_of_discovery_order() {
+        let a = format!(
+            "{}{}",
+            disk("disk1", "MODEL_A_S1", "sdb", "temp=\"30\""),
+            disk("disk2", "MODEL_B_S2", "sdc", "temp=\"31\""),
+        );
+        let b = format!(
+            "{}{}",
+            disk("disk2", "MODEL_B_S2", "sdc", "temp=\"31\""),
+            disk("disk1", "MODEL_A_S1", "sdb", "temp=\"30\""),
+        );
+        assert_eq!(keys_for(&a), keys_for(&b));
+    }
+
+    #[test]
+    fn collision_keys_are_stable_across_orders() {
+        // Two distinct ids that sanitize to the same base key: the lexically
+        // smaller raw id deterministically gets the bare key, in any order.
+        let x = disk("disk1", "Model SER", "sdb", "temp=\"30\"");
+        let y = disk("disk2", "Model/SER", "sdc", "temp=\"31\"");
+        let order1 = format!("{x}{y}");
+        let order2 = format!("{y}{x}");
+        let keys1 = keys_for(&order1);
+        let keys2 = keys_for(&order2);
+        assert_eq!(keys1, keys2);
+        let mapping: HashMap<&str, &str> = keys1
+            .iter()
+            .map(|(id, key)| (id.as_str(), key.as_str()))
+            .collect();
+        assert_eq!(mapping["Model SER"], "Model_SER");
+        assert_eq!(mapping["Model/SER"], "Model_SER-2");
+    }
+
+    #[test]
+    fn disk_replacement_keeps_other_channel_keys() {
+        let before = format!(
+            "{}{}",
+            disk("disk1", "MODEL_A_S1", "sdb", "temp=\"30\""),
+            disk("disk2", "MODEL_B_S2", "sdc", "temp=\"31\""),
+        );
+        let after = format!(
+            "{}{}",
+            disk("disk1", "MODEL_A_S1", "sdb", "temp=\"30\""),
+            disk("disk2", "MODEL_C_S3", "sdc", "temp=\"31\""),
+        );
+        let keys_before = keys_for(&before);
+        let keys_after = keys_for(&after);
+        // The untouched disk keeps its key; the replacement gets a new one.
+        assert!(keys_before.contains(&("MODEL_A_S1".to_string(), "MODEL_A_S1".to_string())));
+        assert!(keys_after.contains(&("MODEL_A_S1".to_string(), "MODEL_A_S1".to_string())));
+        assert!(keys_after.contains(&("MODEL_C_S3".to_string(), "MODEL_C_S3".to_string())));
+        assert!(!keys_after.iter().any(|(id, _)| id == "MODEL_B_S2"));
     }
 
     #[test]

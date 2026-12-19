@@ -28,7 +28,6 @@ use tokio::task::JoinHandle;
 use crate::collector::{HealthLevel, SharedSnapshot, Snapshot};
 use crate::inventory::ExcludedDisk;
 use crate::state::ThermalState;
-use crate::virtual_sensors::DemandReason;
 use crate::{SERVICE_ID, VERSION};
 
 /// Default port for the plugin data proxy (must match `manifest.toml`).
@@ -78,6 +77,10 @@ async fn handle_connection(mut stream: TcpStream, snapshot: SharedSnapshot) -> a
             let guard = snapshot.read().await;
             ("200 OK", snapshot_json(&guard))
         }
+        ("GET", "/config") => {
+            let guard = snapshot.read().await;
+            ("200 OK", config_json(&guard))
+        }
         ("GET", "/health") => (
             "200 OK",
             r#"{"status":"ok","plugin":"unraid-sensors"}"#.into(),
@@ -102,6 +105,35 @@ async fn handle_connection(mut stream: TcpStream, snapshot: SharedSnapshot) -> a
 // JSON payload
 // ---------------------------------------------------------------------------
 
+/// The effective (defaults-filled) config the plugin currently applies, for
+/// the plugin UI's config editor (P1-04). The UI must never render raw file
+/// contents: absent values would show as blanks that a save could turn into
+/// zeros. `error` carries the config-file problem, if any (the last-good
+/// config stays applied).
+#[derive(Serialize)]
+struct ConfigJson {
+    plugin: &'static str,
+    version: &'static str,
+    generated_at_unix: u64,
+    config: crate::config::Config,
+    error: Option<String>,
+}
+
+fn config_json(snapshot: &Snapshot) -> String {
+    let payload = ConfigJson {
+        plugin: SERVICE_ID,
+        version: VERSION,
+        generated_at_unix: snapshot
+            .generated_at
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        config: snapshot.config.clone(),
+        error: snapshot.config_error.clone(),
+    };
+    serde_json::to_string(&payload).unwrap_or_else(|_| r#"{"error":"serialization failed"}"#.into())
+}
+
 #[derive(Serialize)]
 struct SnapshotJson {
     plugin: &'static str,
@@ -112,7 +144,8 @@ struct SnapshotJson {
     stale_warning: Option<String>,
     config_error: Option<String>,
     inventory_notice: Option<String>,
-    parity_active: bool,
+    inventory_suspicious: Option<String>,
+    parity_state: &'static str,
     poll_attributes: Option<i64>,
     md_state: Option<String>,
     fs_state: Option<String>,
@@ -123,7 +156,25 @@ struct SnapshotJson {
     counts: CountsJson,
     disks: Vec<DiskJson>,
     excluded: Vec<ExcludedJson>,
-    virtual_sensors: VirtualJson,
+    sources: Vec<SourceJson>,
+    synthetic: SyntheticJson,
+}
+
+/// The synthetic state sensors' current values (None = unknown/omitted).
+#[derive(Serialize)]
+struct SyntheticJson {
+    parity: Option<f64>,
+    array: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct SourceJson {
+    name: &'static str,
+    path: String,
+    read_ok: bool,
+    missing_is_normal: bool,
+    error: Option<String>,
+    age_seconds: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -153,13 +204,6 @@ struct ExcludedJson {
     name: String,
     disk_type: String,
     reason: String,
-}
-
-#[derive(Serialize)]
-struct VirtualJson {
-    max_active: Option<f64>,
-    demand: Option<f64>,
-    demand_reason: &'static str,
 }
 
 fn snapshot_json(snapshot: &Snapshot) -> String {
@@ -222,7 +266,12 @@ fn snapshot_json(snapshot: &Snapshot) -> String {
         stale_warning: snapshot.stale_warning.clone(),
         config_error: snapshot.config_error.clone(),
         inventory_notice: snapshot.inventory_notice.clone(),
-        parity_active: snapshot.parity_active,
+        inventory_suspicious: snapshot.inventory_suspicious.clone(),
+        parity_state: match snapshot.parity_state {
+            crate::sources::ParityState::Active => "active",
+            crate::sources::ParityState::Inactive => "inactive",
+            crate::sources::ParityState::Unknown => "unknown",
+        },
         poll_attributes: snapshot.var.poll_attributes,
         md_state: snapshot.var.md_state.clone(),
         fs_state: snapshot.var.fs_state.clone(),
@@ -237,16 +286,24 @@ fn snapshot_json(snapshot: &Snapshot) -> String {
         },
         disks,
         excluded,
-        virtual_sensors: VirtualJson {
-            max_active: snapshot.virtual_outcome.max_active,
-            demand: snapshot.virtual_outcome.demand,
-            demand_reason: match snapshot.virtual_outcome.reason {
-                DemandReason::Normal => "normal",
-                DemandReason::Parity => "parity",
-                DemandReason::SensorFailure => "sensor_failure",
-                DemandReason::DataFailure => "data_failure",
-                DemandReason::NoDisks => "no_disks",
-            },
+        sources: snapshot
+            .sources
+            .iter()
+            .map(|source| SourceJson {
+                name: source.name,
+                path: source.path.clone(),
+                read_ok: source.read_ok,
+                missing_is_normal: source.missing_is_normal,
+                error: source.error.clone(),
+                age_seconds: source.age_seconds,
+            })
+            .collect(),
+        synthetic: SyntheticJson {
+            parity: crate::state_sensors::parity_state_value(snapshot.parity_state),
+            array: crate::state_sensors::array_state_value(
+                snapshot.var_ok,
+                snapshot.var.md_state.as_deref(),
+            ),
         },
     };
 
@@ -267,7 +324,6 @@ mod tests {
     use crate::collector::DiskSensor;
     use crate::inventory::{DiskSource, UnraidDisk};
     use crate::state::DiskReading;
-    use crate::virtual_sensors::VirtualOutcome;
 
     fn test_disk(key: &str, name: &str) -> UnraidDisk {
         UnraidDisk {
@@ -327,22 +383,19 @@ mod tests {
             var: crate::sources::parse_var_ini(
                 "poll_attributes=\"30\"\nmdState=\"STARTED\"\nfsState=\"Started\"\ncsrf_token=\"SECRET\"\n",
             ),
-            parity_active: false,
-            virtual_outcome: VirtualOutcome {
-                max_active: Some(33.0),
-                demand: Some(33.0),
-                reason: DemandReason::Normal,
-                any_unavailable: true,
-            },
+            parity_state: crate::sources::ParityState::Inactive,
+            var_ok: true,
             health: HealthLevel::Warning,
             health_detail: Some("1 disk(s) unavailable".into()),
             standby_temp: 0.0,
             stale_warning: None,
+            sources: Vec::new(),
             config_error: None,
             disks_ini_path: "/var/local/emhttp/disks.ini".into(),
-            virtual_enabled: (true, true),
             inventory_notice: None,
+            inventory_suspicious: None,
             refresh_interval_seconds: 5,
+            config: crate::config::Config::default(),
         }
     }
 
@@ -369,8 +422,9 @@ mod tests {
         assert!(disks[2]["temperature"].is_null());
 
         assert_eq!(value["excluded"][0]["name"], "cache");
-        assert_eq!(value["virtual_sensors"]["max_active"], 33.0);
-        assert_eq!(value["virtual_sensors"]["demand_reason"], "normal");
+        // Synthetic state sensors: parity inactive → 0, array STARTED → 100.
+        assert_eq!(value["synthetic"]["parity"], 0.0);
+        assert_eq!(value["synthetic"]["array"], 100.0);
     }
 
     #[test]
@@ -384,6 +438,36 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["poll_attributes"], 30);
         assert_eq!(value["md_state"], "STARTED");
+    }
+
+    #[tokio::test]
+    async fn config_endpoint_serves_effective_values_and_errors() {
+        let snapshot: SharedSnapshot = std::sync::Arc::new(tokio::sync::RwLock::new(
+            std::sync::Arc::new(test_snapshot()),
+        ));
+        let (port, handle) = spawn(snapshot, 0).await.unwrap();
+
+        // GET /config returns the effective config (defaults filled), never
+        // raw file contents.
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        stream
+            .write_all(b"GET /config HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let response = String::from_utf8(buf).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        let body = response.split("\r\n\r\n").nth(1).unwrap();
+        let value: serde_json::Value = serde_json::from_str(body).unwrap();
+        // Effective defaults are present (no blanks a save could zero out).
+        assert_eq!(value["config"]["refresh_interval_seconds"], 5);
+        assert_eq!(value["config"]["standby_temp"], 0.0);
+        assert_eq!(value["config"]["stale_after_seconds"], 900);
+        assert!(value["config"]["type_policies"].is_object());
+        assert!(value["error"].is_null());
+
+        handle.abort();
     }
 
     #[tokio::test]

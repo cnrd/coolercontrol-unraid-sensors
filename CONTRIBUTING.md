@@ -33,7 +33,7 @@ make lint   # fmt --check + clippy -D warnings
 - `src/inventory.rs` — discovery, dedup, policies, stable channel keys
 - `src/state.rs` — thermal state machine (the safety core; test changes here
   carefully)
-- `src/virtual_sensors.rs` — max-active + cooling-demand computation
+- `src/state_sensors.rs` — array and parity state sensors
 - `src/collector.rs` — orchestration, snapshot publishing, change logging
 - `src/service.rs` — gRPC DeviceService (sensors only)
 - `tests/fixtures/` + `tests/contract_test.rs` — end-to-end behavior

@@ -6,7 +6,8 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use tempfile::TempDir;
 use tokio::net::UnixListener;
@@ -15,7 +16,7 @@ use tonic::codegen::tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::Server;
 use tonic::{Code, Request};
 
-use unraid_sensors::collector::{Collector, StatePaths};
+use unraid_sensors::collector::{Collector, SharedSnapshot, StatePaths};
 use unraid_sensors::device_service::v1::device_service_client::DeviceServiceClient;
 use unraid_sensors::device_service::v1::device_service_server::DeviceServiceServer;
 use unraid_sensors::device_service::v1::{
@@ -23,9 +24,8 @@ use unraid_sensors::device_service::v1::{
     ListDevicesRequest, ResetChannelRequest, StatusRequest, StatusResponse,
 };
 use unraid_sensors::models::v1;
-use unraid_sensors::service::{
-    DEMAND_SENSOR_ID, DISKS_DEVICE_ID, MAX_TEMP_SENSOR_ID, PluginService, VIRTUAL_DEVICE_ID,
-};
+use unraid_sensors::service::{DISKS_DEVICE_ID, PluginService, VIRTUAL_DEVICE_ID};
+use unraid_sensors::state_sensors::{ARRAY_STATE_SENSOR_ID, PARITY_STATE_SENSOR_ID};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 
@@ -40,11 +40,87 @@ fn fixture_bytes(name: &str) -> Vec<u8> {
 }
 
 /// A running plugin: fixture files, collector, gRPC server, connected client.
+///
+/// The collector stays accessible so tests can drive additional refresh
+/// ticks and manipulate source files between them (multi-tick scenarios).
 struct Running {
     _dir: TempDir,
+    paths: StatePaths,
+    collector: Collector,
+    snapshot: SharedSnapshot,
     shutdown: CancellationToken,
     server: tokio::task::JoinHandle<()>,
     client: DeviceServiceClient<tonic::transport::Channel>,
+}
+
+impl Running {
+    /// Drive one more collection tick (the background task is not used in
+    /// tests; every tick is explicit).
+    async fn refresh(&mut self) {
+        self.collector.refresh_once().await;
+    }
+
+    /// Backdate a source file's modification time (staleness tests).
+    fn backdate(&self, name: &str, age: Duration) {
+        let path = match name {
+            "disks.ini" => self.paths.disks_ini.clone(),
+            "var.ini" => self.paths.var_ini.clone(),
+            "devs.ini" => self.paths.devs_ini.clone(),
+            other => panic!("unknown fixture target {other}"),
+        };
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        let when = SystemTime::now() - age;
+        let times = std::fs::FileTimes::new().set_modified(when);
+        file.set_times(times).unwrap();
+    }
+
+    async fn disks_status(&self) -> HashMap<String, f64> {
+        temp_values(
+            &self
+                .client
+                .clone()
+                .status(Request::new(StatusRequest {
+                    device_id: DISKS_DEVICE_ID.to_string(),
+                }))
+                .await
+                .unwrap()
+                .into_inner(),
+        )
+    }
+
+    async fn virtual_status(&self) -> HashMap<String, f64> {
+        temp_values(
+            &self
+                .client
+                .clone()
+                .status(Request::new(StatusRequest {
+                    device_id: VIRTUAL_DEVICE_ID.to_string(),
+                }))
+                .await
+                .unwrap()
+                .into_inner(),
+        )
+    }
+
+    async fn health(&self) -> i32 {
+        self.client
+            .clone()
+            .health(Request::new(HealthRequest {}))
+            .await
+            .unwrap()
+            .into_inner()
+            .status
+    }
+
+    async fn list_devices(&self) -> Vec<v1::Device> {
+        self.client
+            .clone()
+            .list_devices(Request::new(ListDevicesRequest {}))
+            .await
+            .unwrap()
+            .into_inner()
+            .devices
+    }
 }
 
 impl Drop for Running {
@@ -98,20 +174,14 @@ async fn start_with_raw(
         path
     });
 
-    let mut collector = Collector::new(
-        StatePaths {
-            disks_ini: paths.disks_ini.clone(),
-            var_ini: paths.var_ini.clone(),
-            devs_ini: paths.devs_ini.clone(),
-        },
-        config_path,
-    );
+    let mut collector = Collector::new(paths.clone(), config_path);
     collector.refresh_once().await;
 
     let socket = dir.path().join("plugin.sock");
     let shutdown = CancellationToken::new();
+    let snapshot = collector.snapshot_handle();
     let service = PluginService::new(
-        collector.snapshot_handle(),
+        std::sync::Arc::clone(&snapshot),
         collector.started(),
         shutdown.clone(),
     );
@@ -131,6 +201,9 @@ async fn start_with_raw(
     let client = connect(&socket).await;
     Running {
         _dir: dir,
+        paths,
+        collector,
+        snapshot,
         shutdown,
         server,
         client,
@@ -176,48 +249,9 @@ fn find_device<'a>(devices: &'a [v1::Device], id: &str) -> Option<&'a v1::Device
     devices.iter().find(|device| device.id == id)
 }
 
-async fn health_status(running: &Running) -> i32 {
-    let response = running
-        .client
-        .clone()
-        .health(Request::new(HealthRequest {}))
-        .await
-        .unwrap()
-        .into_inner();
-    response.status
-}
-
 const STATUS_OK: i32 = 1;
 const STATUS_WARNING: i32 = 2;
 const STATUS_ERROR: i32 = 3;
-
-async fn disks_status(running: &Running) -> HashMap<String, f64> {
-    temp_values(
-        &running
-            .client
-            .clone()
-            .status(Request::new(StatusRequest {
-                device_id: DISKS_DEVICE_ID.to_string(),
-            }))
-            .await
-            .unwrap()
-            .into_inner(),
-    )
-}
-
-async fn virtual_status(running: &Running) -> HashMap<String, f64> {
-    temp_values(
-        &running
-            .client
-            .clone()
-            .status(Request::new(StatusRequest {
-                device_id: VIRTUAL_DEVICE_ID.to_string(),
-            }))
-            .await
-            .unwrap()
-            .into_inner(),
-    )
-}
 
 // ---------------------------------------------------------------------------
 // Normal operation
@@ -233,8 +267,7 @@ async fn normal_array_exposes_expected_sensors() {
     )
     .await;
 
-    // Health is OK and identifies the plugin.
-    assert_eq!(health_status(&running).await, STATUS_OK);
+    assert_eq!(running.health().await, STATUS_OK);
     let health = running
         .client
         .clone()
@@ -245,17 +278,10 @@ async fn normal_array_exposes_expected_sensors() {
     assert_eq!(health.name, "unraid-sensors");
     assert!(!health.version.is_empty());
 
-    // Two devices: disks + virtual.
-    let devices = running
-        .client
-        .clone()
-        .list_devices(Request::new(ListDevicesRequest {}))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(devices.devices.len(), 2);
+    let devices = running.list_devices().await;
+    assert_eq!(devices.len(), 2);
 
-    let disks = find_device(&devices.devices, DISKS_DEVICE_ID).unwrap();
+    let disks = find_device(&devices, DISKS_DEVICE_ID).unwrap();
     assert_eq!(disks.name, "Unraid Storage");
     let temps = &disks.info.as_ref().unwrap().temps;
     // parity + disk1..disk7 = 8 included disks. Cache and flash are excluded
@@ -267,13 +293,17 @@ async fn normal_array_exposes_expected_sensors() {
     assert!(!temps.contains_key("SYNTHCACHE_C0000000030"));
     assert!(!temps.contains_key("SYNTHFLASH_F0000000031"));
 
-    let virtual_device = find_device(&devices.devices, VIRTUAL_DEVICE_ID).unwrap();
+    let virtual_device = find_device(&devices, VIRTUAL_DEVICE_ID).unwrap();
+    assert_eq!(virtual_device.name, "Unraid State (synthetic)");
     let virtual_temps = &virtual_device.info.as_ref().unwrap().temps;
-    assert!(virtual_temps.contains_key(MAX_TEMP_SENSOR_ID));
-    assert!(virtual_temps.contains_key(DEMAND_SENSOR_ID));
+    assert!(virtual_temps.contains_key(PARITY_STATE_SENSOR_ID));
+    assert!(virtual_temps.contains_key(ARRAY_STATE_SENSOR_ID));
+    // Every synthetic label marks the value as synthetic.
+    for info in virtual_temps.values() {
+        assert!(info.label.contains("synthetic"), "label: {}", info.label);
+    }
 
-    // Disk status: measured temps for active disks, sentinel for standby.
-    let values = disks_status(&running).await;
+    let values = running.disks_status().await;
     assert_eq!(values.len(), 8);
     assert_eq!(values["SYNTHPARITY_P0000000001"], 32.0);
     assert_eq!(values["SYNTHDATA_B0000000002"], 33.0);
@@ -281,10 +311,10 @@ async fn normal_array_exposes_expected_sensors() {
     // disk1 is known-standby: the configured sentinel, never a measurement.
     assert_eq!(values["SYNTHDATA_A0000000001"], 0.0);
 
-    // Virtual sensors: hottest active disk; demand equals it without parity.
-    let virtual_values = virtual_status(&running).await;
-    assert_eq!(virtual_values[MAX_TEMP_SENSOR_ID], 33.0);
-    assert_eq!(virtual_values[DEMAND_SENSOR_ID], 33.0);
+    let virtual_values = running.virtual_status().await;
+    // var_normal: no md operation (parity inactive → 0), array STARTED (→ 100).
+    assert_eq!(virtual_values[PARITY_STATE_SENSOR_ID], 0.0);
+    assert_eq!(virtual_values[ARRAY_STATE_SENSOR_ID], 100.0);
 }
 
 #[tokio::test]
@@ -297,20 +327,92 @@ async fn all_standby_array_reports_sentinels() {
     )
     .await;
 
-    let values = disks_status(&running).await;
+    let values = running.disks_status().await;
     assert_eq!(values.len(), 4);
     for value in values.values() {
         assert_eq!(*value, 0.0);
     }
-    let virtual_values = virtual_status(&running).await;
-    // Known idle state, not a fabricated measurement.
-    assert_eq!(virtual_values[MAX_TEMP_SENSOR_ID], 0.0);
-    assert_eq!(virtual_values[DEMAND_SENSOR_ID], 0.0);
-    assert_eq!(health_status(&running).await, STATUS_OK);
+    // The synthetic state sensors still report from var.ini: no parity
+    // operation, array running.
+    let virtual_values = running.virtual_status().await;
+    assert_eq!(virtual_values[PARITY_STATE_SENSOR_ID], 0.0);
+    assert_eq!(virtual_values[ARRAY_STATE_SENSOR_ID], 100.0);
+    assert_eq!(running.health().await, STATUS_OK);
 }
 
 #[tokio::test]
 async fn stopped_array_exposes_only_the_virtual_device() {
+    // A legitimately stopped array: disks.ini full of DISK_NP slots AND
+    // var.ini confirming the stopped state.
+    let running = start(
+        Some(&fixture("disks_stopped.ini")),
+        Some(&fixture("var_stopped.ini")),
+        None,
+        None,
+    )
+    .await;
+
+    let devices = running.list_devices().await;
+    // The virtual device is always present: CoolerControl drops plugins that
+    // report no devices.
+    assert_eq!(devices.len(), 1);
+    assert!(find_device(&devices, VIRTUAL_DEVICE_ID).is_some());
+    assert!(find_device(&devices, DISKS_DEVICE_ID).is_none());
+
+    let virtual_values = running.virtual_status().await;
+    // var_stopped: no parity operation (→ 0), array STOPPED (→ 0).
+    assert_eq!(virtual_values[PARITY_STATE_SENSOR_ID], 0.0);
+    assert_eq!(virtual_values[ARRAY_STATE_SENSOR_ID], 0.0);
+    assert_eq!(running.health().await, STATUS_OK);
+}
+
+// ---------------------------------------------------------------------------
+// P1-01: malformed / suspicious inventories never mean "minimum cooling"
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn valid_utf8_garbage_is_malformed_not_empty_array() {
+    let running = start(
+        Some(&fixture("disks_garbage_text.ini")),
+        Some(&fixture("var_normal.ini")),
+        None,
+        None,
+    )
+    .await;
+
+    let devices = running.list_devices().await;
+    assert_eq!(devices.len(), 1); // virtual only: no trustworthy disk data
+    // Disk sensors are omitted (CoolerControl's failsafe covers them); the
+    // synthetic state sensors still report from the healthy var.ini.
+    let virtual_values = running.virtual_status().await;
+    assert_eq!(virtual_values[PARITY_STATE_SENSOR_ID], 0.0);
+    assert_eq!(virtual_values[ARRAY_STATE_SENSOR_ID], 100.0);
+    assert_eq!(running.health().await, STATUS_ERROR);
+}
+
+#[tokio::test]
+async fn sections_without_disk_structure_are_malformed() {
+    let running = start(
+        Some(&fixture("disks_nostatus.ini")),
+        Some(&fixture("var_normal.ini")),
+        None,
+        None,
+    )
+    .await;
+
+    let devices = running.list_devices().await;
+    assert_eq!(devices.len(), 1);
+    let virtual_values = running.virtual_status().await;
+    assert_eq!(virtual_values[PARITY_STATE_SENSOR_ID], 0.0);
+    assert_eq!(virtual_values[ARRAY_STATE_SENSOR_ID], 100.0);
+    assert_eq!(running.health().await, STATUS_ERROR);
+}
+
+#[tokio::test]
+async fn empty_inventory_while_array_running_is_a_data_failure() {
+    // disks.ini parses to a valid structure with no disks (all slots empty),
+    // but var.ini says the array is STARTED: the inventory emptiness cannot
+    // be trusted, so the tick fails safe instead of reporting an idle array.
     let running = start(
         Some(&fixture("disks_stopped.ini")),
         Some(&fixture("var_normal.ini")),
@@ -319,31 +421,47 @@ async fn stopped_array_exposes_only_the_virtual_device() {
     )
     .await;
 
-    let devices = running
-        .client
-        .clone()
-        .list_devices(Request::new(ListDevicesRequest {}))
-        .await
-        .unwrap()
-        .into_inner();
-    // The virtual device is always present: CoolerControl drops plugins that
-    // report no devices.
-    assert_eq!(devices.devices.len(), 1);
-    assert!(find_device(&devices.devices, VIRTUAL_DEVICE_ID).is_some());
-    assert!(find_device(&devices.devices, DISKS_DEVICE_ID).is_none());
+    let devices = running.list_devices().await;
+    assert_eq!(devices.len(), 1);
+    // No disk device and no disk sensors; Health reports the failure.
+    assert!(find_device(&devices, DISKS_DEVICE_ID).is_none());
+    assert_eq!(running.health().await, STATUS_ERROR);
+}
 
-    let virtual_values = virtual_status(&running).await;
-    assert_eq!(virtual_values[MAX_TEMP_SENSOR_ID], 0.0);
-    assert_eq!(virtual_values[DEMAND_SENSOR_ID], 0.0); // array_stopped_temp
-    assert_eq!(health_status(&running).await, STATUS_OK);
+#[tokio::test]
+async fn recovery_after_temporary_source_failure() {
+    // disks.ini unreadable for one tick, then restored: the next tick
+    // recovers automatically with correct values.
+    let mut running = start(
+        Some(&fixture("disks_normal.ini")),
+        Some(&fixture("var_normal.ini")),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(running.health().await, STATUS_OK);
+
+    // Break the primary source (unreadable: a directory).
+    std::fs::remove_file(running.paths.disks_ini.clone()).unwrap();
+    std::fs::create_dir(running.paths.disks_ini.clone()).unwrap();
+    running.refresh().await;
+    assert_eq!(running.health().await, STATUS_ERROR);
+
+    // Restore.
+    std::fs::remove_dir(running.paths.disks_ini.clone()).unwrap();
+    std::fs::write(running.paths.disks_ini.clone(), fixture("disks_normal.ini")).unwrap();
+    running.refresh().await;
+    assert_eq!(running.health().await, STATUS_OK);
+    let values = running.disks_status().await;
+    assert_eq!(values["SYNTHDATA_B0000000002"], 33.0);
 }
 
 // ---------------------------------------------------------------------------
-// Parity operations
+// Parity operations (synthetic state sensor)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn parity_operation_applies_the_cooling_floor() {
+async fn parity_operation_reports_active_state() {
     let running = start(
         Some(&fixture("disks_normal.ini")),
         Some(&fixture("var_parity.ini")),
@@ -352,27 +470,11 @@ async fn parity_operation_applies_the_cooling_floor() {
     )
     .await;
 
-    let virtual_values = virtual_status(&running).await;
-    // Hottest active disk is 33; parity floor is 50, cap 60.
-    assert_eq!(virtual_values[DEMAND_SENSOR_ID], 50.0);
-    // The max sensor keeps the real measurement.
-    assert_eq!(virtual_values[MAX_TEMP_SENSOR_ID], 33.0);
-    assert_eq!(health_status(&running).await, STATUS_OK);
-}
-
-#[tokio::test]
-async fn parity_operation_respects_a_custom_cap() {
-    let running = start(
-        Some(&fixture("disks_normal.ini")),
-        Some(&fixture("var_parity.ini")),
-        None,
-        Some(r#"{"virtual": {"parity_floor": 20.0, "parity_max": 30.0}}"#),
-    )
-    .await;
-
-    let virtual_values = virtual_status(&running).await;
-    // max(33, 20) = 33, capped at 30.
-    assert_eq!(virtual_values[DEMAND_SENSOR_ID], 30.0);
+    let virtual_values = running.virtual_status().await;
+    // var_parity: mdResyncPos > 0 → operation active → synthetic 100.
+    assert_eq!(virtual_values[PARITY_STATE_SENSOR_ID], 100.0);
+    assert_eq!(virtual_values[ARRAY_STATE_SENSOR_ID], 100.0);
+    assert_eq!(running.health().await, STATUS_OK);
 }
 
 #[tokio::test]
@@ -385,8 +487,85 @@ async fn paused_parity_counts_as_active() {
     )
     .await;
 
-    let virtual_values = virtual_status(&running).await;
-    assert_eq!(virtual_values[DEMAND_SENSOR_ID], 50.0);
+    let virtual_values = running.virtual_status().await;
+    // mdResyncPos > 0 with mdResyncDt == 0: paused still counts as active.
+    assert_eq!(virtual_values[PARITY_STATE_SENSOR_ID], 100.0);
+}
+
+// ---------------------------------------------------------------------------
+// P1-03: unknown parity state is omitted → native failsafe, never "inactive"
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn unreadable_var_ini_omits_synthetic_state_sensors() {
+    let running = start(
+        Some(&fixture("disks_normal.ini")),
+        None, // var.ini missing entirely
+        None,
+        None,
+    )
+    .await;
+
+    // With var.ini unreadable, parity and array states are unknown: both
+    // synthetic sensors are omitted, so CoolerControl's native per-sensor
+    // failsafe provides the conservative behavior.
+    let virtual_values = running.virtual_status().await;
+    assert!(!virtual_values.contains_key(PARITY_STATE_SENSOR_ID));
+    assert!(!virtual_values.contains_key(ARRAY_STATE_SENSOR_ID));
+    // Health warns about the source failure + unknown parity state.
+    assert_eq!(running.health().await, STATUS_WARNING);
+}
+
+#[tokio::test]
+async fn malformed_parity_fields_yield_unknown_not_inactive() {
+    let running = start(
+        Some(&fixture("disks_normal.ini")),
+        Some(&fixture("var_malformed_parity.ini")),
+        None,
+        None,
+    )
+    .await;
+
+    let virtual_values = running.virtual_status().await;
+    // mdResyncPos is unparseable: parity state unknown → omitted (never
+    // reported as inactive). The array state is still known (mdState is
+    // well-formed): STARTED → 100.
+    assert!(!virtual_values.contains_key(PARITY_STATE_SENSOR_ID));
+    assert_eq!(virtual_values[ARRAY_STATE_SENSOR_ID], 100.0);
+    assert_eq!(running.health().await, STATUS_WARNING);
+}
+
+#[tokio::test]
+async fn parity_state_recovers_after_source_failure() {
+    let mut running = start(
+        Some(&fixture("disks_normal.ini")),
+        Some(&fixture("var_parity.ini")),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        running.virtual_status().await[PARITY_STATE_SENSOR_ID],
+        100.0
+    );
+
+    // var.ini becomes unreadable: parity unknown → omitted.
+    std::fs::remove_file(running.paths.var_ini.clone()).unwrap();
+    std::fs::create_dir(running.paths.var_ini.clone()).unwrap();
+    running.refresh().await;
+    assert!(
+        !running
+            .virtual_status()
+            .await
+            .contains_key(PARITY_STATE_SENSOR_ID)
+    );
+
+    // Restore with an idle var: back to inactive (0).
+    std::fs::remove_dir(running.paths.var_ini.clone()).unwrap();
+    std::fs::write(running.paths.var_ini.clone(), fixture("var_normal.ini")).unwrap();
+    running.refresh().await;
+    assert_eq!(running.virtual_status().await[PARITY_STATE_SENSOR_ID], 0.0);
+    assert_eq!(running.health().await, STATUS_OK);
 }
 
 // ---------------------------------------------------------------------------
@@ -403,38 +582,27 @@ async fn garbage_disks_file_fails_safe() {
     )
     .await;
 
-    let devices = running
-        .client
-        .clone()
-        .list_devices(Request::new(ListDevicesRequest {}))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(devices.devices.len(), 1); // virtual only
+    let devices = running.list_devices().await;
+    assert_eq!(devices.len(), 1); // virtual only
 
-    let virtual_values = virtual_status(&running).await;
-    // "Unknown is hot": the demand sensor floors at the failure value and the
-    // max sensor is omitted (CoolerControl's failsafe covers it).
-    assert_eq!(virtual_values[DEMAND_SENSOR_ID], 100.0);
-    assert!(!virtual_values.contains_key(MAX_TEMP_SENSOR_ID));
-    assert_eq!(health_status(&running).await, STATUS_ERROR);
+    // Disk sensors are omitted (CoolerControl's failsafe covers them); the
+    // synthetic state sensors still report from the healthy var.ini.
+    let virtual_values = running.virtual_status().await;
+    assert_eq!(virtual_values[PARITY_STATE_SENSOR_ID], 0.0);
+    assert_eq!(virtual_values[ARRAY_STATE_SENSOR_ID], 100.0);
+    assert_eq!(running.health().await, STATUS_ERROR);
 }
 
 #[tokio::test]
 async fn missing_disks_file_fails_safe() {
     let running = start(None, Some(&fixture("var_normal.ini")), None, None).await;
 
-    let devices = running
-        .client
-        .clone()
-        .list_devices(Request::new(ListDevicesRequest {}))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(devices.devices.len(), 1);
-    let virtual_values = virtual_status(&running).await;
-    assert_eq!(virtual_values[DEMAND_SENSOR_ID], 100.0);
-    assert_eq!(health_status(&running).await, STATUS_ERROR);
+    let devices = running.list_devices().await;
+    assert_eq!(devices.len(), 1);
+    let virtual_values = running.virtual_status().await;
+    assert_eq!(virtual_values[PARITY_STATE_SENSOR_ID], 0.0);
+    assert_eq!(virtual_values[ARRAY_STATE_SENSOR_ID], 100.0);
+    assert_eq!(running.health().await, STATUS_ERROR);
 }
 
 #[tokio::test]
@@ -449,11 +617,11 @@ async fn partial_write_degrades_gracefully() {
     )
     .await;
 
-    let values = disks_status(&running).await;
+    let values = running.disks_status().await;
     assert_eq!(values.len(), 2);
     assert_eq!(values["SYNTHPARITY_P0000000001"], 32.0);
     assert_eq!(values["SYNTHDATA_A0000000001"], 31.0);
-    assert_eq!(health_status(&running).await, STATUS_OK);
+    assert_eq!(running.health().await, STATUS_OK);
 }
 
 #[tokio::test]
@@ -466,17 +634,12 @@ async fn duplicate_ids_invalidate_the_inventory() {
     )
     .await;
 
-    let devices = running
-        .client
-        .clone()
-        .list_devices(Request::new(ListDevicesRequest {}))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(devices.devices.len(), 1); // fail closed: no disk device
-    let virtual_values = virtual_status(&running).await;
-    assert_eq!(virtual_values[DEMAND_SENSOR_ID], 100.0);
-    assert_eq!(health_status(&running).await, STATUS_ERROR);
+    let devices = running.list_devices().await;
+    assert_eq!(devices.len(), 1); // fail closed: no disk device
+    let virtual_values = running.virtual_status().await;
+    assert_eq!(virtual_values[PARITY_STATE_SENSOR_ID], 0.0);
+    assert_eq!(virtual_values[ARRAY_STATE_SENSOR_ID], 100.0);
+    assert_eq!(running.health().await, STATUS_ERROR);
 }
 
 #[tokio::test]
@@ -491,15 +654,12 @@ async fn waking_disk_is_unavailable_not_standby() {
     )
     .await;
 
-    let values = disks_status(&running).await;
+    let values = running.disks_status().await;
     assert_eq!(values.len(), 2); // parity + disk2 only
     assert!(!values.contains_key("SYNTHDATA_A0000000001"));
-    let virtual_values = virtual_status(&running).await;
-    // One unavailable disk floors the demand sensor.
-    assert_eq!(virtual_values[DEMAND_SENSOR_ID], 100.0);
-    // The max sensor still reflects the measurable disks.
-    assert_eq!(virtual_values[MAX_TEMP_SENSOR_ID], 33.0);
-    assert_eq!(health_status(&running).await, STATUS_WARNING);
+    // The unavailable disk's sensor is omitted: CoolerControl's per-sensor
+    // failsafe covers it (no plugin-side substitution).
+    assert_eq!(running.health().await, STATUS_WARNING);
 }
 
 #[tokio::test]
@@ -512,16 +672,157 @@ async fn disabled_smart_polling_marks_active_disks_unavailable() {
     )
     .await;
 
-    let values = disks_status(&running).await;
+    let values = running.disks_status().await;
     // Only the known-standby disk reports (sentinel); active disks with a
     // numeric temp are unavailable because freshness cannot be established.
     assert_eq!(values.len(), 1);
     assert_eq!(values["SYNTHDATA_A0000000001"], 0.0);
+    // Omitted active-disk sensors → CoolerControl's per-sensor failsafe.
+    assert_eq!(running.health().await, STATUS_WARNING);
+}
 
-    let virtual_values = virtual_status(&running).await;
-    assert_eq!(virtual_values[DEMAND_SENSOR_ID], 100.0);
-    assert!(!virtual_values.contains_key(MAX_TEMP_SENSOR_ID));
-    assert_eq!(health_status(&running).await, STATUS_WARNING);
+// ---------------------------------------------------------------------------
+// P1-02: a stale snapshot is never served as current
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn stale_snapshot_is_refused_and_recovery_is_automatic() {
+    let mut running = start(
+        Some(&fixture("disks_normal.ini")),
+        Some(&fixture("var_normal.ini")),
+        None,
+        None,
+    )
+    .await;
+
+    // Fresh: status served.
+    assert!(!running.disks_status().await.is_empty());
+
+    // Simulate a stalled collector: publish a snapshot whose last successful
+    // refresh is 10 minutes old (freshness window is 4×5s + 15s = 35s).
+    {
+        let current = running.snapshot.read().await.clone();
+        let mut stale = (*current).clone();
+        stale.generated_at = SystemTime::now() - Duration::from_secs(600);
+        *running.snapshot.write().await = Arc::new(stale);
+    }
+
+    // Status refuses to serve stale data as current.
+    let result = running
+        .client
+        .clone()
+        .status(Request::new(StatusRequest {
+            device_id: DISKS_DEVICE_ID.to_string(),
+        }))
+        .await;
+    assert_eq!(result.unwrap_err().code(), Code::Unavailable);
+
+    // Health reports the failure.
+    assert_eq!(running.health().await, STATUS_ERROR);
+
+    // Recovery is automatic: the next real refresh publishes a fresh
+    // snapshot and serving resumes.
+    running.refresh().await;
+    assert!(!running.disks_status().await.is_empty());
+    assert_eq!(running.health().await, STATUS_OK);
+}
+
+// ---------------------------------------------------------------------------
+// P2-01: per-source freshness
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn stalled_disks_ini_warns_only_while_disks_are_active() {
+    // Active disks + a stale disks.ini: emhttpd should have rewritten it.
+    let mut running = start(
+        Some(&fixture("disks_normal.ini")),
+        Some(&fixture("var_normal.ini")),
+        None,
+        None,
+    )
+    .await;
+    running.backdate("disks.ini", Duration::from_secs(3600));
+    running.refresh().await;
+    let health = running.health().await;
+    assert_eq!(
+        health, STATUS_WARNING,
+        "stale disks.ini with active disks must warn"
+    );
+
+    // All disks asleep + the same stale file: no false warning (emhttpd
+    // legitimately stops rewriting when everything is spun down).
+    let mut sleeping = start(
+        Some(&fixture("disks_all_standby.ini")),
+        Some(&fixture("var_normal.ini")),
+        None,
+        None,
+    )
+    .await;
+    sleeping.backdate("disks.ini", Duration::from_secs(3600));
+    sleeping.refresh().await;
+    assert_eq!(sleeping.health().await, STATUS_OK);
+}
+
+#[tokio::test]
+async fn a_static_var_ini_never_triggers_a_staleness_warning() {
+    // var.ini legitimately changes rarely: an old mtime must not warn while
+    // disks.ini is fresh.
+    let mut running = start(
+        Some(&fixture("disks_normal.ini")),
+        Some(&fixture("var_normal.ini")),
+        None,
+        None,
+    )
+    .await;
+    running.backdate("var.ini", Duration::from_secs(86_400));
+    running.refresh().await;
+    assert_eq!(running.health().await, STATUS_OK);
+}
+
+// ---------------------------------------------------------------------------
+// P2-03: devs.ini failures retain previously monitored unassigned disks
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn unreadable_devs_ini_retains_unassigned_disks_as_unavailable() {
+    let mut running = start(
+        Some(&fixture("disks_normal.ini")),
+        Some(&fixture("var_normal.ini")),
+        Some(&fixture("devs_unassigned.ini")),
+        None,
+    )
+    .await;
+
+    // Baseline: unassigned disks are monitored.
+    let values = running.disks_status().await;
+    assert_eq!(values.len(), 10);
+    assert_eq!(values["SYNTHUNASSIGN_U0000000040"], 31.0);
+
+    // devs.ini becomes unreadable (a directory instead of a file).
+    std::fs::remove_file(running.paths.devs_ini.clone()).unwrap();
+    std::fs::create_dir(running.paths.devs_ini.clone()).unwrap();
+    running.refresh().await;
+
+    let values = running.disks_status().await;
+    // The array disks still report; the retained unassigned disks are
+    // unavailable (omitted), not silently dropped from the daemon's view.
+    assert_eq!(values.len(), 8);
+    assert!(!values.contains_key("SYNTHUNASSIGN_U0000000040"));
+    // Health warns about the source failure.
+    assert_eq!(running.health().await, STATUS_WARNING);
+
+    // Recovery: devs.ini readable again → unassigned disks return.
+    std::fs::remove_dir(running.paths.devs_ini.clone()).unwrap();
+    std::fs::write(
+        running.paths.devs_ini.clone(),
+        fixture("devs_unassigned.ini"),
+    )
+    .unwrap();
+    running.refresh().await;
+    let values = running.disks_status().await;
+    assert_eq!(values.len(), 10);
+    assert_eq!(values["SYNTHUNASSIGN_U0000000040"], 31.0);
+    assert_eq!(running.health().await, STATUS_OK);
 }
 
 // ---------------------------------------------------------------------------
@@ -538,7 +839,7 @@ async fn unassigned_devices_are_included() {
     )
     .await;
 
-    let values = disks_status(&running).await;
+    let values = running.disks_status().await;
     // 8 array disks + 2 unassigned.
     assert_eq!(values.len(), 10);
     assert_eq!(values["SYNTHUNASSIGN_U0000000040"], 31.0);
@@ -555,7 +856,7 @@ async fn unassigned_duplicate_of_array_id_is_ignored() {
     )
     .await;
 
-    let values = disks_status(&running).await;
+    let values = running.disks_status().await;
     assert_eq!(values.len(), 8);
     // The array source won: disk1 keeps its own state, not the duplicate's.
     assert_eq!(values["SYNTHDATA_A0000000001"], 0.0);
@@ -575,7 +876,7 @@ async fn standby_temp_config_is_applied() {
     )
     .await;
 
-    let values = disks_status(&running).await;
+    let values = running.disks_status().await;
     assert_eq!(values["SYNTHDATA_A0000000001"], 5.0);
 }
 
@@ -590,9 +891,9 @@ async fn invalid_config_falls_back_to_defaults_and_warns() {
     .await;
 
     // Defaults apply, health warns about the config problem.
-    let values = disks_status(&running).await;
+    let values = running.disks_status().await;
     assert_eq!(values["SYNTHDATA_A0000000001"], 0.0);
-    assert_eq!(health_status(&running).await, STATUS_WARNING);
+    assert_eq!(running.health().await, STATUS_WARNING);
 }
 
 // ---------------------------------------------------------------------------

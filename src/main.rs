@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use log::{LevelFilter, info};
+use log::{LevelFilter, error, info};
 use tokio::net::{UnixListener, UnixStream};
 use tokio_util::sync::CancellationToken;
 use tonic::codegen::tokio_stream::wrappers::UnixListenerStream;
@@ -118,17 +118,18 @@ async fn main() -> Result<()> {
     let listener = bind_socket(&args.socket).await?;
     info!("Serving on {}", args.socket.display());
 
-    // Keep refreshing until shutdown.
-    let mut refresh_collector = collector; // moved into the task
-    let refresh_handle = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(
-            refresh_collector.refresh_interval_seconds(),
-        ));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticker.tick().await;
-            refresh_collector.refresh_once().await;
-        }
+    // Keep refreshing until shutdown. The loop re-reads the configured
+    // interval every iteration (P3-01), and a watchdog takes the process down
+    // if the collector task ever terminates (panic or otherwise), so the
+    // supervisor restarts it with a clean state instead of the service
+    // serving a frozen snapshot forever (P1-02).
+    let refresh_token = run_token.clone();
+    let refresh_collector = collector; // moved into the task
+    let refresh_handle = tokio::spawn(refresh_loop(refresh_collector));
+    tokio::spawn(async move {
+        let _ = refresh_handle.await;
+        error!("collector task terminated; restarting the plugin process");
+        refresh_token.cancel();
     });
 
     let result = Server::builder()
@@ -136,13 +137,23 @@ async fn main() -> Result<()> {
         .serve_with_incoming_shutdown(UnixListenerStream::new(listener), run_token.cancelled())
         .await;
 
-    refresh_handle.abort();
     // Remove our socket file so a restart can bind cleanly.
     let _ = tokio::fs::remove_file(&args.socket).await;
 
     result.context("gRPC server failed")?;
     info!("Shutdown complete");
     Ok(())
+}
+
+/// Collector refresh loop: re-reads the configured interval every iteration
+/// so config changes to `refresh_interval_seconds` take effect without a
+/// restart (P3-01).
+async fn refresh_loop(mut collector: unraid_sensors::collector::Collector) {
+    loop {
+        let interval = collector.refresh_interval_seconds();
+        tokio::time::sleep(Duration::from_secs(interval)).await;
+        collector.refresh_once().await;
+    }
 }
 
 /// Binds the UDS, removing a stale socket file left by an unclean shutdown.

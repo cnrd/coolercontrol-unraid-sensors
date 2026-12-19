@@ -14,30 +14,41 @@ array cooling demand — without ever polling physical disks.
 
 ## What it exposes
 
+The plugin is a **generic sensor provider**: it exposes Unraid's storage data
+independently and leaves all cooling policy (aggregation, curves, parity
+overrides) to CoolerControl's native mechanisms — Mix custom sensors, graph /
+mix / overlay profiles.
+
 Two gRPC devices:
 
 | Device | Sensors |
 |---|---|
 | **Unraid Storage** (`unraid-disks`) | One temperature sensor per included disk, keyed by the stable Unraid disk id (model/serial), labeled `slot · type · device`. |
-| **Unraid Storage Virtual** (`unraid-virtual`) | `max-active-disk-temp` (hottest *measured* disk temperature) and `array-cooling-demand` (synthetic demand: parity floor/cap, sensor-failure floor). Clearly labeled virtual — never mixed with real measurements. |
+| **Unraid State (synthetic)** (`unraid-virtual`) | `parity-state` and `array-state`: pure state encodings (0 = off/inactive/stopped, 100 = on/active/running), every label marked synthetic. Unknown states are **omitted**, so CoolerControl's native failsafe is conservative. Independent of physical disk temperatures. |
 
-Per-disk states:
+Per-disk states (encoded in the per-disk sensor values; rich state —
+active/standby/waking/unavailable, role, activity — is also shown in the
+plugin UI and data proxy):
 
 - **Active** → measured temperature.
 - **Standby** (`spundown=1`, a *known* state) → configurable synthetic
   sentinel (default 0 °C, matching CoolerControl's Drive Power State
-  convention), excluded from max/demand calculations.
+  convention).
 - **Waking** (observed standby→active transition, bounded grace window) →
   sentinel held; the pre-standby reading is never reused.
 - **Unavailable** (unknown temperature) → the sensor is **omitted**, so
   CoolerControl's own failsafe (100 °C after 8 stale polls) applies. Nothing
   is ever fabricated, and unavailable is never mapped to standby.
 
-Parity operations (check/repair/reconstruct/clear, detected via
-`mdResyncPos`/`mdResync` in `var.ini`) raise `array-cooling-demand` to a
-configurable floor (default 50 °C) capped at a configurable maximum
-(default 60 °C) — bounded cooling for hours-long operations instead of pinned
-fans or ignored heat.
+Typical CoolerControl-native uses (configured by the user, not the plugin):
+
+- Hottest disk → **Mix custom sensor** (Maximum) over the disk sensors.
+- Parity override → **graph profile keyed on `parity-state`** (0 = inactive,
+  100 = active), combined via a **Mix profile (Maximum)** with the
+  disk-temperature profile; the parity profile's own shape sets the duty
+  ceiling.
+- Sensor/data failures → CoolerControl's per-sensor failsafe (omitted sensors
+  report 100 °C after 8 stale polls).
 
 ## Safety properties
 
@@ -102,18 +113,20 @@ overwrites an existing `config.json`. Then continue with step 3 below.
 
 4. **Restart the container.** Verify:
    - CoolerControl → Plugins shows `unraid-sensors` running;
-   - devices **Unraid Storage** and **Unraid Storage Virtual** appear;
+   - devices **Unraid Storage** and **Unraid State (synthetic)** appear;
    - `docker logs coolercontrold 2>&1 | grep cc-plugin-unraid-sensors` is clean.
 
-5. **Build fan profiles** referencing the disk sensors, `max-active-disk-temp`
-   or `array-cooling-demand` as usual.
+5. **Build fan profiles** in CoolerControl referencing the disk sensors and
+   the synthetic state sensors (see "What it exposes" above for the
+   native-mechanism patterns: Mix custom sensors, graph/mix profiles).
 
 The plugin ships a **UI page** (CoolerControl → Plugins → unraid-sensors):
-live disk inventory and states, virtual sensor readout, parity/polling
-status, excluded-disk diagnostics, inventory-change notices, and a
-configuration editor. It reads data through CoolerControl's plugin data
-proxy (read-only JSON on `127.0.0.1:8797`, session-authenticated, loopback
-only; `--http-port 0` disables it).
+live disk inventory and states, synthetic state-sensor readout,
+parity/polling status, excluded-disk diagnostics, inventory-change notices,
+and a configuration editor that loads the plugin's *effective* config,
+validates before saving, and confirms application. It reads data through
+CoolerControl's plugin data proxy (read-only JSON on `127.0.0.1:8797`,
+session-authenticated, loopback only; `--http-port 0` disables it).
 
 Optional configuration: copy `config-example.json` to `config.json` next to
 the binary (or edit it in the plugin UI), then restart the container.
@@ -137,10 +150,7 @@ Key options:
 | `standby_temp` | 0.0 | Synthetic sentinel for known-standby/waking disks. |
 | `type_policies` | Data/Parity/Unassigned include; Cache/Flash exclude | Per-type inclusion. |
 | `disk_policies` | `{}` | Per-disk overrides keyed by stable Unraid id. |
-| `virtual.parity_floor` / `parity_max` | 50 / 60 | Cooling-demand floor/cap during md array operations. |
-| `virtual.sensor_failure_temp` | 100 | Demand on sensor/data failure ("unknown is hot"). |
-| `virtual.array_stopped_temp` | 0 | Demand when the inventory is empty (array stopped). |
-| `stale_after_seconds` | 900 | State files untouched this long → health WARNING (never failsafes disks by itself). |
+| `stale_after_seconds` | 900 | `disks.ini` untouched this long *while disks are active* → health WARNING (a sleeping array never triggers it). |
 | `wake_grace_seconds` | null (derived: `poll_attributes + 15`) | Bounded standby→waking window. |
 
 An invalid `config.json` never breaks the plugin: the last-good config is
@@ -168,6 +178,7 @@ make run     # show CLI help
 
 - [x] Phase 0/1: core plugin, state machine, contract tests (v0.1.0)
 - [x] Phase 2: release bundle, install script, plugin UI page + data proxy (v0.2.0)
+- [x] Independent-review remediation + generic-sensor-provider pivot (v0.3.0)
 - [ ] Phase 3: soak and failure drills on Unraid hardware
 - [ ] Phase 4: CoolerControl plugin-catalog listing, CA template PR,
       upstream dynamic-inventory feature request, aarch64 bundle

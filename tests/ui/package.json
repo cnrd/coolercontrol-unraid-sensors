@@ -1,0 +1,12 @@
+{
+  "name": "unraid-sensors-ui-tests",
+  "private": true,
+  "type": "module",
+  "description": "Browser-level (jsdom) tests for the unraid-sensors plugin UI",
+  "scripts": {
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "jsdom": "^26.0.0"
+  }
+}

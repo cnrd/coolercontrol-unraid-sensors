@@ -15,7 +15,8 @@
 //!   keys;
 //! - [`state`]: per-disk thermal state machine (valid/standby/waking/
 //!   unavailable);
-//! - [`virtual_sensors`]: synthetic max-active and cooling-demand sensors;
+//! - [`state_sensors`]: synthetic parity-state / array-state sensors
+//!   (pure state encodings, independent of physical temperatures);
 //! - [`collector`]: orchestration + immutable snapshot publishing;
 //! - [`service`]: the gRPC `DeviceService` implementation (sensors only;
 //!   every fan-control RPC is `Unimplemented`).
@@ -27,7 +28,7 @@ pub mod inventory;
 pub mod service;
 pub mod sources;
 pub mod state;
-pub mod virtual_sensors;
+pub mod state_sensors;
 
 pub const SERVICE_ID: &str = env!("CARGO_PKG_NAME");
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -164,6 +164,65 @@ fn parse_i64(value: &str) -> Option<i64> {
     trimmed.parse::<i64>().ok()
 }
 
+/// Parity/md-operation state, distinguishing a known state from unknown.
+///
+/// Unknown is its own state (review finding P1-03): a failed `var.ini` read or
+/// missing/malformed parity fields must never be interpreted as "no parity
+/// operation". Consumers treat Unknown conservatively (as if active).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParityState {
+    /// An md operation is running (check/repair/reconstruct/clear), including
+    /// a paused one.
+    Active,
+    /// Fields read cleanly and show no operation.
+    #[default]
+    Inactive,
+    /// The source could not establish the state this tick.
+    Unknown,
+}
+
+impl ParityState {
+    /// True when cooling-demand parity handling should apply. Unknown applies
+    /// it too: an unverifiable array state is treated conservatively.
+    pub fn applies(&self) -> bool {
+        matches!(self, ParityState::Active | ParityState::Unknown)
+    }
+}
+
+/// Derives the parity state for one tick from a `var.ini` read.
+///
+/// - Read failure → [`ParityState::Unknown`] (the previous state is *not*
+///   retained for demand decisions; retention would mask a stuck source).
+/// - Read OK but `mdResyncPos`/`mdResync` missing or unparseable → Unknown.
+/// - Read OK with both fields present → Active/Inactive.
+pub fn parity_state_from(var_read_ok: bool, var: &VarState) -> ParityState {
+    if !var_read_ok {
+        return ParityState::Unknown;
+    }
+    match (var.md_resync_pos, var.md_resync) {
+        (Some(pos), Some(resync)) if pos >= 0 && resync >= 0 => {
+            if pos > 0 || resync > 0 {
+                ParityState::Active
+            } else {
+                ParityState::Inactive
+            }
+        }
+        _ => ParityState::Unknown,
+    }
+}
+
+/// True when parsed INI sections look like real emhttpd disk sections.
+///
+/// Every emhttpd `disks.ini` section carries a `status` key (even empty
+/// `DISK_NP` slots). A readable file that parses to nothing structured — zero
+/// sections, or sections without `status` — is malformed or a partial write,
+/// not an intentionally empty inventory (review finding P1-01).
+pub fn sections_look_structured(sections: &[IniSection]) -> bool {
+    sections
+        .iter()
+        .any(|section| section.values.contains_key("status"))
+}
+
 /// A successfully read state file: content plus its modification time.
 #[derive(Debug, Clone)]
 pub struct StateFile {

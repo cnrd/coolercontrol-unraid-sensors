@@ -1,0 +1,12 @@
+{
+  "name": "unraid-sensors-integration-tests",
+  "private": true,
+  "type": "module",
+  "description": "Full-stack browser integration tests for the unraid-sensors plugin UI",
+  "scripts": {
+    "test": "node run.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.66.1"
+  }
+}

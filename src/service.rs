@@ -25,16 +25,17 @@ use crate::device_service::v1::{
 };
 use crate::models::v1::{self as pb, Device, DeviceInfo, DriverInfo, TempInfo};
 use crate::state::ThermalState;
+use crate::state_sensors;
 use crate::{SERVICE_ID, VERSION};
 
 /// Stable gRPC device ids (frozen at daemon start; see the inventory-freeze
 /// limitation in the README).
 pub const DISKS_DEVICE_ID: &str = "unraid-disks";
+/// Kept stable across the sensor redesign so CoolerControl device UIDs do
+/// not churn; the display name is now "Unraid State (synthetic)".
 pub const VIRTUAL_DEVICE_ID: &str = "unraid-virtual";
 
-/// Stable virtual sensor ids.
-pub const MAX_TEMP_SENSOR_ID: &str = "max-active-disk-temp";
-pub const DEMAND_SENSOR_ID: &str = "array-cooling-demand";
+use crate::state_sensors::{ARRAY_STATE_SENSOR_ID, PARITY_STATE_SENSOR_ID};
 
 const NO_FAN_CONTROL: &str =
     "unraid-sensors is a read-only sensor plugin; fan control belongs to CoolerControl";
@@ -65,6 +66,20 @@ impl PluginService {
     }
 }
 
+/// P1-02: independent snapshot-freshness gate.
+///
+/// A stalled or terminated collector must not keep serving its last snapshot
+/// indefinitely: once the snapshot is older than the freshness window
+/// (4× the refresh interval + 15 s), `Status` fails — CoolerControl's
+/// per-sensor staleness logic then substitutes its failsafe values — and
+/// `Health` reports ERROR. Recovery is automatic: the next successful refresh
+/// updates `generated_at` and serving resumes.
+fn staleness(snap: &Snapshot, now: SystemTime) -> Option<Duration> {
+    let window = Duration::from_secs(snap.refresh_interval_seconds.saturating_mul(4) + 15);
+    let age = now.duration_since(snap.generated_at).ok()?;
+    (age > window).then_some(age)
+}
+
 #[tonic::async_trait]
 impl DeviceService for PluginService {
     /// Confirms the service connection and reports plugin health.
@@ -73,18 +88,38 @@ impl DeviceService for PluginService {
         _request: Request<HealthRequest>,
     ) -> Result<Response<HealthResponse>, Status> {
         let snapshot = self.current_snapshot().await;
-        let status = match snapshot.health {
-            HealthLevel::Ok => health_response::Status::Ok,
-            HealthLevel::Warning => health_response::Status::Warning,
-            HealthLevel::Error => health_response::Status::Error,
+        let now = SystemTime::now();
+        let stale_age = staleness(&snapshot, now);
+        let status = match stale_age {
+            // A stalled collector is an error regardless of the snapshot's
+            // own health level: its values can no longer be trusted.
+            Some(_) => health_response::Status::Error,
+            None => match snapshot.health {
+                HealthLevel::Ok => health_response::Status::Ok,
+                HealthLevel::Warning => health_response::Status::Warning,
+                HealthLevel::Error => health_response::Status::Error,
+            },
+        };
+        let detail = match stale_age {
+            Some(age) => Some(format!(
+                "collector stalled: last successful refresh {}s ago",
+                age.as_secs()
+            )),
+            None => snapshot.health_detail.clone(),
         };
         let uptime = self.started.elapsed().unwrap_or_default();
-        Ok(Response::new(HealthResponse {
+        let response = HealthResponse {
             name: SERVICE_ID.to_string(),
             version: VERSION.to_string(),
             status: status.into(),
             uptime_seconds: uptime.as_secs(),
-        }))
+        };
+        if let Some(detail) = detail {
+            // HealthResponse has no detail field; the reason surfaces in the
+            // daemon log and the plugin UI instead.
+            log::warn!("Health detail: {detail}");
+        }
+        Ok(Response::new(response))
     }
 
     /// Declares the plugin's devices. Called once per daemon connection;
@@ -142,51 +177,39 @@ impl DeviceService for PluginService {
             );
         }
 
-        // The virtual device is always present: CoolerControl drops plugin
-        // services that report no devices, so at least one device must exist
-        // even with the array stopped.
-        let (max_enabled, demand_enabled) = snapshot.virtual_enabled;
-        let mut virtual_temps: HashMap<String, TempInfo> = HashMap::new();
-        let mut number = 1u32;
-        if max_enabled {
-            virtual_temps.insert(
-                MAX_TEMP_SENSOR_ID.to_string(),
-                TempInfo {
-                    label: "Max active disk temp (virtual)".to_string(),
-                    number,
-                },
-            );
-            number += 1;
-        }
-        if demand_enabled {
-            virtual_temps.insert(
-                DEMAND_SENSOR_ID.to_string(),
-                TempInfo {
-                    label: "Array cooling demand (virtual)".to_string(),
-                    number,
-                },
-            );
-        }
-        if virtual_temps.is_empty() {
-            log::warn!(
-                "Both virtual sensors are disabled and no disks are present: \
-                 CoolerControl will drop this plugin's devices. Enable at \
-                 least one virtual sensor or add disks."
-            );
-        }
+        // The synthetic state device is always present: CoolerControl drops
+        // plugin services that report no devices, so at least one device must
+        // exist even with the array stopped. Both sensors are always
+        // declared; unknown states are omitted from Status, so
+        // CoolerControl's native failsafe provides the conservative behavior.
+        let mut synthetic_temps: HashMap<String, TempInfo> = HashMap::new();
+        synthetic_temps.insert(
+            PARITY_STATE_SENSOR_ID.to_string(),
+            TempInfo {
+                label: "Parity/md operation (synthetic: 0 = inactive, 100 = active)".to_string(),
+                number: 1,
+            },
+        );
+        synthetic_temps.insert(
+            ARRAY_STATE_SENSOR_ID.to_string(),
+            TempInfo {
+                label: "Array state (synthetic: 0 = stopped, 100 = running)".to_string(),
+                number: 2,
+            },
+        );
         devices.push(Device {
             id: VIRTUAL_DEVICE_ID.to_string(),
-            name: "Unraid Storage Virtual".to_string(),
+            name: "Unraid State (synthetic)".to_string(),
             uid_info: Some("unraid-emhttpd-virtual".to_string()),
             info: Some(DeviceInfo {
-                temps: virtual_temps,
+                temps: synthetic_temps,
                 temp_min: Some(0.0),
                 temp_max: Some(100.0),
                 model: Some(
-                    "Synthetic cooling-demand sensors (not physical measurements)".to_string(),
+                    "Synthetic array state sensors (not physical measurements)".to_string(),
                 ),
                 driver_info: Some(DriverInfo {
-                    name: Some("unraid-sensors-virtual".to_string()),
+                    name: Some("unraid-sensors-state".to_string()),
                     version: Some(VERSION.to_string()),
                     locations: vec!["synthetic".to_string()],
                 }),
@@ -234,6 +257,16 @@ impl DeviceService for PluginService {
     ) -> Result<Response<StatusResponse>, Status> {
         let device_id = request.into_inner().device_id;
         let snapshot = self.current_snapshot().await;
+        // P1-02: never serve a stale snapshot as if it were current. Failing
+        // the call lets CoolerControl's per-sensor staleness logic apply its
+        // failsafe values instead of frozen ones.
+        if let Some(age) = staleness(&snapshot, SystemTime::now()) {
+            return Err(Status::unavailable(format!(
+                "unraid-sensors collector stalled: last successful refresh {}s ago; \
+                 refusing to serve stale sensor data",
+                age.as_secs()
+            )));
+        }
         let mut statuses: Vec<pb::Status> = Vec::new();
 
         match device_id.as_str() {
@@ -260,17 +293,22 @@ impl DeviceService for PluginService {
                 }
             }
             VIRTUAL_DEVICE_ID => {
-                let (max_enabled, demand_enabled) = snapshot.virtual_enabled;
-                if max_enabled && let Some(temp) = snapshot.virtual_outcome.max_active {
+                // Synthetic state sensors: pure encodings (0 = off, 100 = on).
+                // Unknown states are omitted so CoolerControl's native
+                // per-sensor failsafe provides the conservative behavior.
+                if let Some(value) = state_sensors::parity_state_value(snapshot.parity_state) {
                     statuses.push(pb::Status {
-                        id: MAX_TEMP_SENSOR_ID.to_string(),
-                        metric: Some(pb::status::Metric::Temp(temp)),
+                        id: PARITY_STATE_SENSOR_ID.to_string(),
+                        metric: Some(pb::status::Metric::Temp(value)),
                     });
                 }
-                if demand_enabled && let Some(demand) = snapshot.virtual_outcome.demand {
+                if let Some(value) = state_sensors::array_state_value(
+                    snapshot.var_ok,
+                    snapshot.var.md_state.as_deref(),
+                ) {
                     statuses.push(pb::Status {
-                        id: DEMAND_SENSOR_ID.to_string(),
-                        metric: Some(pb::status::Metric::Temp(demand)),
+                        id: ARRAY_STATE_SENSOR_ID.to_string(),
+                        metric: Some(pb::status::Metric::Temp(value)),
                     });
                 }
             }

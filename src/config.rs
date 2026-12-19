@@ -44,63 +44,6 @@ impl<'de> Deserialize<'de> for Policy {
     }
 }
 
-/// Virtual (synthetic) sensor settings. These values are cooling-demand
-/// inputs, never physical measurements.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct VirtualConfig {
-    /// Expose `max-active-disk-temp`.
-    #[serde(default = "yes")]
-    pub max_temp_enabled: bool,
-    /// Expose `array-cooling-demand`.
-    #[serde(default = "yes")]
-    pub demand_enabled: bool,
-    /// Minimum cooling demand while an md array operation (parity check,
-    /// repair, reconstruct, clear) runs.
-    #[serde(default = "default_parity_floor")]
-    pub parity_floor: f64,
-    /// Maximum cooling demand while such an operation runs.
-    #[serde(default = "default_parity_max")]
-    pub parity_max: f64,
-    /// Cooling demand reported when sensor data fails or a disk's temperature
-    /// is unavailable ("unknown is hot", matching CoolerControl's own
-    /// failsafe value).
-    #[serde(default = "default_sensor_failure_temp")]
-    pub sensor_failure_temp: f64,
-    /// Cooling demand reported when the inventory has no disks at all
-    /// (array stopped).
-    #[serde(default = "default_array_stopped_temp")]
-    pub array_stopped_temp: f64,
-}
-
-fn yes() -> bool {
-    true
-}
-fn default_parity_floor() -> f64 {
-    50.0
-}
-fn default_parity_max() -> f64 {
-    60.0
-}
-fn default_sensor_failure_temp() -> f64 {
-    100.0
-}
-fn default_array_stopped_temp() -> f64 {
-    0.0
-}
-
-impl Default for VirtualConfig {
-    fn default() -> Self {
-        Self {
-            max_temp_enabled: yes(),
-            demand_enabled: yes(),
-            parity_floor: default_parity_floor(),
-            parity_max: default_parity_max(),
-            sensor_failure_temp: default_sensor_failure_temp(),
-            array_stopped_temp: default_array_stopped_temp(),
-        }
-    }
-}
-
 /// Full plugin configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
@@ -131,8 +74,6 @@ pub struct Config {
     /// Per-disk overrides keyed by the stable Unraid disk id.
     #[serde(default)]
     pub disk_policies: BTreeMap<String, Policy>,
-    #[serde(default, rename = "virtual")]
-    pub virtual_sensors: VirtualConfig,
 }
 
 fn default_refresh_interval() -> u64 {
@@ -158,7 +99,6 @@ impl Default for Config {
             wake_grace_margin_seconds: default_wake_grace_margin(),
             type_policies: BTreeMap::new(),
             disk_policies: BTreeMap::new(),
-            virtual_sensors: VirtualConfig::default(),
         }
     }
 }
@@ -232,37 +172,6 @@ impl Config {
                 default_wake_grace_margin()
             ));
             self.wake_grace_margin_seconds = default_wake_grace_margin();
-        }
-        for (name, value) in [
-            ("parity_floor", self.virtual_sensors.parity_floor),
-            ("parity_max", self.virtual_sensors.parity_max),
-            (
-                "sensor_failure_temp",
-                self.virtual_sensors.sensor_failure_temp,
-            ),
-            (
-                "array_stopped_temp",
-                self.virtual_sensors.array_stopped_temp,
-            ),
-        ] {
-            if let Err(err) = validate_temp(value, name) {
-                warnings.push(format!("{err}; using default"));
-                match name {
-                    "parity_floor" => self.virtual_sensors.parity_floor = default_parity_floor(),
-                    "parity_max" => self.virtual_sensors.parity_max = default_parity_max(),
-                    "sensor_failure_temp" => {
-                        self.virtual_sensors.sensor_failure_temp = default_sensor_failure_temp();
-                    }
-                    _ => self.virtual_sensors.array_stopped_temp = default_array_stopped_temp(),
-                }
-            }
-        }
-        if self.virtual_sensors.parity_floor > self.virtual_sensors.parity_max {
-            warnings.push(format!(
-                "parity_floor {} above parity_max {}; capping floor",
-                self.virtual_sensors.parity_floor, self.virtual_sensors.parity_max
-            ));
-            self.virtual_sensors.parity_floor = self.virtual_sensors.parity_max;
         }
         warnings
     }
@@ -400,9 +309,7 @@ mod tests {
         let config = Config::default();
         assert_eq!(config.refresh_interval_seconds, 5);
         assert_eq!(config.standby_temp, 0.0);
-        assert_eq!(config.virtual_sensors.parity_floor, 50.0);
-        assert_eq!(config.virtual_sensors.parity_max, 60.0);
-        assert_eq!(config.virtual_sensors.sensor_failure_temp, 100.0);
+        assert_eq!(config.stale_after_seconds, 900);
         assert_eq!(config.policy_for_type("Data"), Policy::Include);
         assert_eq!(config.policy_for_type("Parity"), Policy::Include);
         assert_eq!(config.policy_for_type("Cache"), Policy::Exclude);
@@ -422,7 +329,7 @@ mod tests {
         let config = Config::from_json(r#"{"standby_temp": 5.0}"#).unwrap();
         assert_eq!(config.standby_temp, 5.0);
         assert_eq!(config.refresh_interval_seconds, 5);
-        assert_eq!(config.virtual_sensors.parity_floor, 50.0);
+        assert_eq!(config.stale_after_seconds, 900);
     }
 
     #[test]
@@ -442,15 +349,12 @@ mod tests {
 
     #[test]
     fn normalize_clamps_out_of_range_values() {
-        let mut config = Config::from_json(
-            r#"{"refresh_interval_seconds": 0, "standby_temp": 999.0, "virtual": {"parity_floor": 70.0, "parity_max": 60.0}}"#,
-        )
-        .unwrap();
+        let mut config =
+            Config::from_json(r#"{"refresh_interval_seconds": 0, "standby_temp": 999.0}"#).unwrap();
         let warnings = config.normalize();
         assert!(!warnings.is_empty());
         assert_eq!(config.refresh_interval_seconds, 5);
         assert_eq!(config.standby_temp, 0.0);
-        assert_eq!(config.virtual_sensors.parity_floor, 60.0); // capped to parity_max
     }
 
     #[test]
